@@ -157,7 +157,7 @@ On the next run, `update-ipshield.sh` creates `${SET_NAME}-allow` via atomic swa
 
 | Source | Description |
 |---|---|
-| [Data-Shield](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist) | Critical malicious IP list |
+| [Data-Shield](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist) | Malicious IP list |
 | [Spamhaus DROP](https://www.spamhaus.org/drop/) | Hijacked network ranges |
 | [Emerging Threats](https://rules.emergingthreats.net/) | IPs blocked by ET rules |
 | [CI Army (CINS)](https://cinsscore.com/) | IPs with poor reputation score |
@@ -412,7 +412,7 @@ Au prochain run, `update-ipshield.sh` crée `${SET_NAME}-allow` via swap atomiqu
 
 | Source | Description |
 |---|---|
-| [Data-Shield](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist) | Liste critique d'IP malveillantes |
+| [Data-Shield](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist) | Liste d'IP malveillantes |
 | [Spamhaus DROP](https://www.spamhaus.org/drop/) | Plages réseau détournées (hijack) |
 | [Emerging Threats](https://rules.emergingthreats.net/) | IP bloquées par règles ET |
 | [CI Army (CINS)](https://cinsscore.com/) | IP à mauvais score de réputation |

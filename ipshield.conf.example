@@ -10,7 +10,7 @@
 # --- Blocklist sources ---
 # URLs downloaded in parallel.
 URLS=(
-  "https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_critical_data-shield_ipv4_blocklist.txt"
+  "https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_data-shield_ipv4_blocklist.txt"
   "https://www.spamhaus.org/drop/drop.txt"
   "https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt"
   "https://cinsscore.com/list/ci-badguys.txt"

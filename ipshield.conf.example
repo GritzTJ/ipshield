@@ -28,6 +28,7 @@ URLS=(
   "https://iplists.firehol.org/files/blocklist_net_ua.ipset"
   "https://iplists.firehol.org/files/sslproxies_7d.ipset"
   "https://iplists.firehol.org/files/socks_proxy_7d.ipset"
+  "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt"
 )
 
 # --- ipset blacklist name ---

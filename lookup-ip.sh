@@ -210,6 +210,7 @@ source_name() {
     *blocklist_net_ua*)      echo "BlockList.net.ua" ;;
     *sslproxies*)            echo "SSL Proxies" ;;
     *socks_proxy*)           echo "SOCKS Proxies" ;;
+    *lists_vpn*vpn/ipv4*)    echo "VPN Networks" ;;
     *firehol*)               echo "FireHOL Level 1" ;;
     *greensnow*)             echo "GreenSnow" ;;
     *blocklist.de*)          echo "Blocklist.de" ;;

@@ -77,6 +77,13 @@ ipshield installs blocklist rules only; on direct `iptables`/`nftables`, non-bla
 
 `/etc/ipshield.conf` is the single source of truth. `setup-ipshield.sh` copies it from `ipshield.conf.example` (chmod 600, owner root) when missing; an existing file is left intact.
 
+**Upgrading:** because your file is left intact, source changes are not applied automatically. Compare the `URLS` array in `/etc/ipshield.conf` with `ipshield.conf.example`. In particular, the former Data-Shield `prod_critical` URL now returns 404; replace it, then refresh:
+
+```bash
+sudo sed -i 's#prod_critical_data-shield#prod_data-shield#' /etc/ipshield.conf
+sudo systemctl start ipshield.service
+```
+
 | Variable | Default | Description |
 |---|---|---|
 | `URLS` | see [Blocklist sources](#blocklist-sources) | Array of blocklist URLs |
@@ -176,6 +183,14 @@ On the next run, `update-ipshield.sh` creates `${SET_NAME}-allow` via atomic swa
 | [SSL Proxies](https://www.sslproxies.org/) | Open HTTPS proxies seen in the last 7 days (via FireHOL mirror) |
 | [SOCKS Proxies](https://iplists.firehol.org/?ipset=socks_proxy_7d) | Open SOCKS proxies seen in the last 7 days (FireHOL list) |
 | [VPN Networks](https://github.com/X4BNet/lists_vpn) | Commercial VPN provider netblocks (X4BNet, built from VPN ASNs) |
+
+**The VPN Networks list is broad — check that it suits your server before keeping it:**
+
+- It covers **Apple iCloud Private Relay**: on a public web server, iPhone, iPad and Mac visitors who have it enabled and connect over IPv4 are blocked.
+- It includes whole hosting providers (M247 and Datacamp made up about 80% of its addresses in December 2026) and business VPN/SASE gateways, so partners, webhooks or mail servers hosted there are blocked too.
+- If you reach the server through a commercial VPN (SSH included), add your address to `WHITELIST` first.
+
+There is no per-source exception: to keep these visitors, remove the `lists_vpn` line from `URLS`.
 
 Customisable via the `URLS` variable in `/etc/ipshield.conf`.
 
@@ -333,6 +348,13 @@ ipshield installe uniquement des règles de blocklist ; avec `iptables`/`nftable
 
 `/etc/ipshield.conf` est la source de vérité unique. `setup-ipshield.sh` le copie depuis `ipshield.conf.example` (chmod 600, owner root) s'il est absent ; un fichier existant est laissé intact.
 
+**Mise à jour :** votre fichier étant laissé intact, les changements de sources ne sont pas appliqués automatiquement. Comparez le tableau `URLS` de `/etc/ipshield.conf` avec `ipshield.conf.example`. En particulier, l'ancienne URL Data-Shield `prod_critical` renvoie désormais 404 ; remplacez-la, puis rafraîchissez :
+
+```bash
+sudo sed -i 's#prod_critical_data-shield#prod_data-shield#' /etc/ipshield.conf
+sudo systemctl start ipshield.service
+```
+
 | Variable | Défaut | Description |
 |---|---|---|
 | `URLS` | voir [Sources de blocage](#sources-de-blocage) | Tableau des URLs de listes de blocage |
@@ -432,6 +454,14 @@ Au prochain run, `update-ipshield.sh` crée `${SET_NAME}-allow` via swap atomiqu
 | [SSL Proxies](https://www.sslproxies.org/) | Proxys HTTPS ouverts vus sur les 7 derniers jours (via miroir FireHOL) |
 | [SOCKS Proxies](https://iplists.firehol.org/?ipset=socks_proxy_7d) | Proxys SOCKS ouverts vus sur les 7 derniers jours (liste FireHOL) |
 | [VPN Networks](https://github.com/X4BNet/lists_vpn) | Plages des fournisseurs VPN commerciaux (X4BNet, construit à partir des ASN de VPN) |
+
+**La liste VPN Networks est large — vérifiez qu'elle convient à votre serveur avant de la garder :**
+
+- Elle couvre **Apple iCloud Private Relay** : sur un serveur web public, les visiteurs iPhone, iPad et Mac qui l'ont activé et se connectent en IPv4 sont bloqués.
+- Elle inclut des hébergeurs entiers (M247 et Datacamp représentaient environ 80 % de ses adresses en décembre 2026) et des passerelles VPN/SASE d'entreprise : les partenaires, webhooks ou serveurs mail qui y sont hébergés sont donc bloqués aussi.
+- Si vous accédez au serveur via un VPN commercial (SSH compris), ajoutez d'abord votre adresse à `WHITELIST`.
+
+Il n'existe pas d'exception par source : pour garder ces visiteurs, retirez la ligne `lists_vpn` de `URLS`.
 
 Personnalisable via la variable `URLS` dans `/etc/ipshield.conf`.
 

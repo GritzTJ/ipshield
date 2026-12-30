@@ -233,6 +233,17 @@ if ! [[ "$SOURCE_CACHE_MAX_AGE" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# --- Manager files (optional, written by the ipshield manager agent) ---
+: "${MANAGER_DIR:=/var/lib/ipshield/manager}"
+if [[ "$MANAGER_DIR" != /* ]] || [[ "$MANAGER_DIR" =~ [[:space:]] ]]; then
+  echo "Error: MANAGER_DIR invalid ('$MANAGER_DIR'). Absolute path without whitespace expected." >&2
+  exit 1
+fi
+# Upper bound on manager URLs: each one is a parallel download written to /run,
+# so an unbounded list would let a compromised manager exhaust the host.
+MANAGER_MAX_URLS=50
+MANAGER_REVISION=0
+
 # --- Derived variables ---
 IPSET_TYPE="hash:net"
 IPSET_FAMILY="inet"
@@ -261,6 +272,8 @@ CURL_OPTS=( -fsSL --compressed --connect-timeout 10 --max-time 30 --max-filesize
 # source exceeding this decompressed cap is truncated, treated as a failed
 # download, and falls back to its last-known-good cache.
 MAX_DL_BYTES=67108864
+MANAGER_BLOCK_FILE="${TMP_DIR}/manager.block"
+MANAGER_REJECTED_FILE="${TMP_DIR}/manager.rejected"
 
 if [ "${#TEMP_SET}" -gt 31 ]; then
   echo "Error: temporary set name too long (${#TEMP_SET} > 31)" >&2
@@ -284,6 +297,100 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { err "Error: missing command: $1"; exit 1; }; }
+
+# --- Manager files ---
+# These files are DATA received over the network: they are only ever read line
+# by line and validated, never sourced, evaluated or passed to a command.
+
+# True if $1 is a directory only root can modify.
+_is_root_only_dir() {
+  local owner perms
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  owner="$(stat -c '%u' "$1")" && perms="$(stat -c '%a' "$1")" || return 1
+  [ "$owner" = "0" ] && (( (8#$perms & 022) == 0 ))
+}
+
+# Summarise the lines of $MANAGER_REJECTED_FILE: one log entry per line would
+# let a hostile file flood the journal. %q neutralises control characters.
+_report_manager_rejects() {
+  local what="$1"
+  local total line
+  [ -s "$MANAGER_REJECTED_FILE" ] || return 0
+  total="$(wc -l < "$MANAGER_REJECTED_FILE")"
+  err "Warning: manager: $(fmt_num "$total") $what line(s) rejected:"
+  while IFS= read -r line; do
+    err "Warning: manager:   $(printf '%q' "${line:0:200}")"
+  done < <(head -n 5 "$MANAGER_REJECTED_FILE")
+  [ "$total" -le 5 ] || err "Warning: manager:   ... and $(fmt_num "$((total - 5))") more."
+}
+
+# Append the manager URLs to URLS and snapshot its block entries.
+# MANAGER_DIR/current is resolved once: the agent publishes a new revision by
+# switching that link, so every file read here belongs to the same revision.
+load_manager_files() {
+  local base dir url next
+  local url_count=0
+  local over_limit=0
+  local -a keys=()
+  local -A seen=()
+
+  [ -e "$MANAGER_DIR/current" ] || [ -L "$MANAGER_DIR/current" ] || return 0
+  base="$(readlink -f "$MANAGER_DIR" || true)"
+  dir="$(readlink -f "$MANAGER_DIR/current" || true)"
+  # A direct child of MANAGER_DIR, so that these two checks cover the path.
+  if [ -z "$dir" ] || [ "${dir%/*}" != "$base" ] \
+     || ! _is_root_only_dir "$base" || ! _is_root_only_dir "$dir"; then
+    err "Warning: manager files in $MANAGER_DIR ignored (missing, outside this directory, not owned by root, or group/world-writable)."
+    return 0
+  fi
+
+  if [ -f "$dir/revision" ]; then
+    IFS= read -r MANAGER_REVISION < "$dir/revision" || true
+  fi
+  if ! [[ "$MANAGER_REVISION" =~ ^[1-9][0-9]{0,17}(\.[0-9a-f]{8})?$ ]]; then
+    err "Warning: manager: missing or invalid revision; reported as 0."
+    MANAGER_REVISION=0
+  fi
+
+  if [ -f "$dir/urls" ]; then
+    for url in "${URLS[@]}"; do
+      [ -z "$url" ] || seen["$url"]=1
+    done
+    : > "$MANAGER_REJECTED_FILE"
+    while IFS= read -r url || [ -n "$url" ]; do
+      [[ "$url" =~ [^[:space:]] ]] || continue
+      # URL characters only: no whitespace, and none of the {} [] that curl
+      # would expand into many requests.
+      if ! [[ "$url" =~ ^https://[A-Za-z0-9._~:/?#@!\$\&\'\(\)*+,\;=%-]+$ ]]; then
+        printf '%s\n' "$url" >> "$MANAGER_REJECTED_FILE"
+        continue
+      fi
+      [ -z "${seen["$url"]:-}" ] || continue
+      if [ "$url_count" -ge "$MANAGER_MAX_URLS" ]; then
+        over_limit=1
+        break
+      fi
+      seen["$url"]=1
+      # URLS may be sparse: append after its last key.
+      keys=("${!URLS[@]}")
+      next=$(( keys[${#keys[@]} - 1] + 1 ))
+      URLS[next]="$url"
+      MANAGER_URL_KEYS[next]=1
+      url_count=$((url_count + 1))
+    done < "$dir/urls"
+    _report_manager_rejects "URL"
+    if [ "$over_limit" -eq 1 ]; then
+      err "Warning: manager: more than $MANAGER_MAX_URLS URLs received; the others are ignored."
+    fi
+  fi
+
+  if [ -f "$dir/block" ]; then
+    # Bare IPs become /32 here so rejected lines can be found by comparing with
+    # the parser output.
+    sed -E -e '/^[[:space:]]*$/d' -e 's#^[0-9.]+$#&/32#' "$dir/block" > "$MANAGER_BLOCK_FILE"
+  fi
+  log "Manager files: revision $MANAGER_REVISION, $url_count additional URL(s)."
+}
 
 # --- Active firewall detection ---
 iptables_input_rules_present() {
@@ -1117,6 +1224,11 @@ if [ "$APPLY_ONLY" -eq 1 ]; then
   # Fallthrough: continue with the full pipeline below.
 fi
 
+# --- Manager URLs and block entries ---
+# MANAGER_URL_KEYS: keys of URLS that came from the manager.
+declare -a MANAGER_URL_KEYS=()
+load_manager_files
+
 # --- HTTP source warning ---
 for url in "${URLS[@]}"; do
   if [[ "$url" =~ ^http:// ]]; then
@@ -1136,8 +1248,11 @@ for i in "${!URLS[@]}"; do
   # non-zero status; wait below then treats it as a failed download. An explicit
   # subshell is required: for a backgrounded pipeline, `wait $!` would otherwise
   # only see head's exit status, never curl's.
+  # Manager URLs are restricted to HTTPS, redirects included.
+  url_curl_opts=( "${CURL_OPTS[@]}" )
+  [ -z "${MANAGER_URL_KEYS[$i]:-}" ] || url_curl_opts+=( --proto '=https' )
   ( set -o pipefail
-    curl "${CURL_OPTS[@]}" "${URLS[$i]}" 2>"${TMP_DIR}/curl.${i}.err" \
+    curl "${url_curl_opts[@]}" "${URLS[$i]}" 2>"${TMP_DIR}/curl.${i}.err" \
       | head -c "$MAX_DL_BYTES" > "${TMP_DIR}/dl.${i}"
   ) &
   # Index by the URLS key (not +=) so the wait loop's ${DL_PIDS[$i]} stays
@@ -1396,6 +1511,15 @@ if [ "${#WHITELIST[@]}" -gt 0 ]; then
   sort -u "$WL_FILE" -o "$WL_FILE"
   wl_count="$(wc -l < "$WL_FILE")"
   log "Whitelist: $(fmt_num "$wl_count") entry(ies)."
+fi
+
+# --- Manager block entries (same parser and safeguards as external lists) ---
+if [ -s "$MANAGER_BLOCK_FILE" ]; then
+  { grep -aE '^[0-9.]+/[0-9]+$' "$MANAGER_BLOCK_FILE" || true; } \
+    | awk -v min_prefix="$BLOCKLIST_MIN_PREFIX" "$AWK_PROG" > "${TMP_DIR}/src.manager"
+  grep -avxF -f "${TMP_DIR}/src.manager" "$MANAGER_BLOCK_FILE" > "$MANAGER_REJECTED_FILE" || true
+  _report_manager_rejects "block"
+  log "Manager block entries: $(fmt_num "$(wc -l < "${TMP_DIR}/src.manager")") accepted."
 fi
 
 cat "${TMP_DIR}"/src.* 2>/dev/null | sort -u > "$UNIQ_FILE" || true

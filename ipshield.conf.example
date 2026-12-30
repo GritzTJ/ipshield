@@ -146,3 +146,12 @@ SOURCE_CACHE_MAX_AGE=14
 #                   Integer 0-32; /0 is always rejected.
 MANAGER_EXEMPT=1
 MANAGER_EXEMPT_MIN_PREFIX=24
+
+# --- Files exchanged with the manager agent ---
+# Defaults shown; change only if /var/lib is not suitable. Absolute paths
+# without whitespace.
+# MANAGER_DIR: rules received from the manager (lists, blocks, exemptions).
+#              Ignored if not owned by root or if group/world-writable.
+# STATUS_FILE: outcome of the last refresh, written by update-ipshield.sh.
+#MANAGER_DIR="/var/lib/ipshield/manager"
+#STATUS_FILE="/var/lib/ipshield/status"

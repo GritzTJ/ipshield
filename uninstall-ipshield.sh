@@ -1,5 +1,5 @@
 #!/bin/bash
-# ipshield v1.2.10
+# ipshield v1.3.0
 set -euo pipefail
 umask 077
 
@@ -32,6 +32,10 @@ This script:
     nftables.service drop-in, and the safe-ports configuration files;
   - restores /etc/nftables.conf from its .ipshield.bak backup when present;
   - removes the rsyslog filter (30-ipshield.conf) and logrotate configs;
+  - removes the manager agent (ipshield-agent.timer, ipshield-agent.service,
+    /etc/ipshield-agent), what it received and recorded
+    (/var/lib/ipshield/manager, /var/lib/ipshield/agent.state) and the refresh
+    status file (/var/lib/ipshield/status);
   - optionally removes /etc/ipshield.conf and the ipset save file
     (separate prompt -- user-editable data);
   - optionally removes /var/log/update-ipshield.log + /var/log/ipshield.log
@@ -108,6 +112,11 @@ fi
 # cannot be cleaned by this script). The path is hardcoded in lookup-ip.sh, so
 # match it verbatim here rather than expose a knob no one will tune.
 LOOKUP_CACHE_DIR="/var/cache/ipshield/lookup"
+# Same defaults as update-ipshield.sh; a value it would refuse is not followed.
+: "${MANAGER_DIR:=/var/lib/ipshield/manager}"
+[[ "$MANAGER_DIR" == /* && ! "$MANAGER_DIR" =~ [[:space:]] ]] || MANAGER_DIR="/var/lib/ipshield/manager"
+: "${STATUS_FILE:=/var/lib/ipshield/status}"
+[[ "$STATUS_FILE" == /* && ! "$STATUS_FILE" =~ [[:space:]] ]] || STATUS_FILE="/var/lib/ipshield/status"
 
 # --- Lock shared with update-ipshield.sh (anti-race against ipshield.timer) ---
 # Without this lock, a scheduled update-ipshield.sh run could re-create the rules
@@ -345,6 +354,50 @@ remove_firewalld_rules() {
   return 1
 }
 
+# >>> manager agent
+# Fixed paths of agent-ipshield.sh.
+AGENT_DIR="/etc/ipshield-agent"
+AGENT_TIMER="/etc/systemd/system/ipshield-agent.timer"
+AGENT_SERVICE="/etc/systemd/system/ipshield-agent.service"
+AGENT_STATE_FILE="/var/lib/ipshield/agent.state"
+
+list_agent_artifacts() {
+  local path
+  for path in "$AGENT_TIMER" "$AGENT_SERVICE" "$AGENT_DIR" "$MANAGER_DIR" "$STATUS_FILE" "$AGENT_STATE_FILE"; do
+    [ ! -e "$path" ] || echo "$path"
+  done
+}
+
+remove_agent_units() {
+  [ -f "$AGENT_TIMER" ] || [ -f "$AGENT_SERVICE" ] || return 0
+  [ ! -f "$AGENT_TIMER" ] || systemctl disable --now ipshield-agent.timer 2>/dev/null || true
+  [ ! -f "$AGENT_SERVICE" ] || systemctl stop ipshield-agent.service 2>/dev/null || true
+  rm -f -- "$AGENT_TIMER" "$AGENT_SERVICE" || err "Warning: cannot remove the agent units."
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+remove_agent_files() {
+  local base target
+  rm -rf -- "$AGENT_DIR" || err "Warning: cannot remove $AGENT_DIR."
+  # In MANAGER_DIR, only what the agent creates is deleted (rules, the "current"
+  # link, its target and rev.*): a mistyped MANAGER_DIR costs nothing.
+  if [ -d "$MANAGER_DIR" ]; then
+    base="$(readlink -f "$MANAGER_DIR")"
+    if [ -L "$base/current" ]; then
+      target="$(readlink -f "$base/current" || true)"
+      rm -f -- "$base/current" || err "Warning: cannot remove $base/current."
+      if [ -n "$target" ] && [ "${target%/*}" = "$base" ]; then
+        rm -rf -- "$target" || err "Warning: cannot remove $target."
+      fi
+    fi
+    [ ! -f "$base/rules" ] || rm -f -- "$base/rules" || err "Warning: cannot remove $base/rules."
+    rm -rf -- "$base"/rev.* || err "Warning: cannot remove $base/rev.*."
+    rmdir "$MANAGER_DIR" 2>/dev/null || err "Warning: $MANAGER_DIR kept: it is not empty, or is a link."
+  fi
+  rm -f -- "$STATUS_FILE" "$AGENT_STATE_FILE" || err "Warning: cannot remove the status and agent state files."
+}
+# <<< manager agent
+
 # --- Display existing ipshield rules ---
 show_iptables_rules() {
   local chain="$1"
@@ -530,6 +583,16 @@ else
 fi
 
 echo ""
+log "${PREFIX}--- manager agent + refresh status ---"
+agent_artifacts="$(list_agent_artifacts)"
+if [ -n "$agent_artifacts" ]; then
+  echo "$agent_artifacts" | awk '{print "  " $0}'
+  [ "$APPLY" -eq 1 ] && echo "  -> will be removed automatically."
+else
+  echo "  (none)"
+fi
+
+echo ""
 log "${PREFIX}--- nftables.service drop-in ---"
 nft_dropin_preview="/etc/systemd/system/nftables.service.d/ipshield.conf"
 if [ -f "$nft_dropin_preview" ]; then
@@ -601,6 +664,21 @@ if ! ask_yes_no "Confirm uninstall?" no; then
 fi
 
 # --- Apply ---
+# The manager agent goes first: a running exchange could write its files again.
+if [ -n "$agent_artifacts" ]; then
+  log "Removing the manager agent and the refresh status..."
+  agent_attached=0
+  [ ! -e "$AGENT_DIR/token" ] || agent_attached=1
+  remove_agent_units
+  # Lock of agent-ipshield.sh, for an exchange started by hand.
+  exec 8>/run/ipshield-agent.lock
+  flock -w 120 8 || err "Warning: an agent exchange is still running."
+  remove_agent_files
+  log "Manager agent and refresh status removed."
+  [ "$agent_attached" -eq 0 ] || log "Revoke this server in the manager console too."
+  echo ""
+fi
+
 log "Removing rules..."
 case "$FW" in
   iptables|nftables)

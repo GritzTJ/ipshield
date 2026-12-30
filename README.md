@@ -104,6 +104,10 @@ sudo systemctl start ipshield.service
 | `SOURCE_CACHE_DIR` | `/var/lib/ipshield/sources` | Per-source last-known-good cache directory (fallback when a source fails or shrinks). |
 | `SOURCE_MIN_RATIO` | `0.5` | Below this fraction of the last good count, a source is considered degraded and its cached copy is used (`0` disables). |
 | `SOURCE_CACHE_MAX_AGE` | `14` | Cache age (days) beyond which new data is trusted even if degraded. |
+| `MANAGER_EXEMPT` | `1` | `0` ignores the exemptions sent by the [manager](#manager-agent). |
+| `MANAGER_EXEMPT_MIN_PREFIX` | `24` | Exemptions wider than this prefix are rejected (`/0` always is). |
+| `MANAGER_DIR` | `/var/lib/ipshield/manager` | Rules received from the manager. |
+| `STATUS_FILE` | `/var/lib/ipshield/status` | Outcome of the last refresh, read by the agent. |
 
 All variables are documented inline in `ipshield.conf.example`.
 
@@ -151,6 +155,43 @@ On the next run, `update-ipshield.sh` creates `${SET_NAME}-allow` via atomic swa
 
 > **Anti-typo safeguard**: by default, any prefix `< /8` is rejected (`WHITELIST_MIN_PREFIX=8`). Blocks the classic `0.0.0.0/0` typo. Lower `WHITELIST_MIN_PREFIX` explicitly to allow a wider prefix.
 
+### Manager agent
+
+Optional. `agent-ipshield.sh` attaches the server to an ipshield manager (a separate web console, not part of this repository), which **completes** the local configuration with its own lists (`https://` only), blocks and exemptions. It never replaces `/etc/ipshield.conf`, runs no command on the server and adds no new kind of firewall rule. Without it, ipshield behaves as described above.
+
+**Before attaching, add your administration IP to `WHITELIST`** and refresh: apart from the whitelist, nothing prevents the manager from blocking it.
+
+```bash
+sudo systemctl start ipshield.service          # after editing WHITELIST
+sudo ./agent-ipshield.sh join https://manager.example.com
+```
+
+`join` needs an installed ipshield (`setup-ipshield.sh`) and asks for the enrolment code shown by the console (single use, valid 15 minutes). The code is typed at the prompt, never given as an argument. Options: `--interval MIN` (1-1440, default 5) and `--ca FILE` (PEM certificate of a private authority). The `ipshield-agent.timer` unit runs the script from the clone: keep it in place (after moving it, `leave` then `join` again).
+
+At each exchange the agent sends: ipshield version, host name, outcome of the last refresh, local list URLs and whitelist, failing sources, the number of rejected packets and the 50 most frequent source IP / port / protocol found in the logs (a sample when `LOG_LIMIT` applies). When the rules change, it runs `ipshield.service`.
+
+- **Delay:** a change takes a few minutes (next exchange plus a full refresh).
+- **Established connections are not cut:** only new connections are blocked.
+- **Blocks** go through the same filters as the lists: reserved ranges and prefixes shorter than `BLOCKLIST_MIN_PREFIX` are rejected.
+- **Exemptions** only lift ipshield's blocking; the rest of the firewall still applies (unlike `WHITELIST`). No `ACCEPT` rule is added. See `MANAGER_EXEMPT` and `MANAGER_EXEMPT_MIN_PREFIX`.
+- **Manager unreachable:** the last rules stay in force, and entries still expire on time.
+- **Server revoked in the console:** exemptions are removed, lists and blocks are kept until `leave`.
+
+| File | Content |
+|---|---|
+| `/etc/ipshield-agent/` | Manager URL and server token (root only) |
+| `/var/lib/ipshield/manager/` | Rules received |
+| `/var/lib/ipshield/status` | Outcome of the last refresh |
+| `/var/lib/ipshield/agent.state` | Readings of the last successful exchange |
+
+Follow the agent with `journalctl -u ipshield-agent.service`. To detach:
+
+```bash
+sudo ./agent-ipshield.sh leave
+```
+
+`leave` removes the token, the agent units and everything received from the manager, then refreshes the blocklist; revoke the server in the console too.
+
 ### Scripts
 
 | Script | Purpose |
@@ -159,6 +200,7 @@ On the next run, `update-ipshield.sh` creates `${SET_NAME}-allow` via atomic swa
 | `setup-ipshield.sh` | Interactive firewall installation + systemd timer + rsyslog/logrotate (idempotent) |
 | `lookup-ip.sh` | Look up an IP across blocklist sources (diagnostic) |
 | `uninstall-ipshield.sh` | Clean uninstall (dry-run by default, `--apply` to execute) |
+| `agent-ipshield.sh` | Attach the server to an ipshield manager (`join`, `sync`, `leave`) |
 
 ### Blocklist sources
 
@@ -214,7 +256,7 @@ sudo ./uninstall-ipshield.sh
 sudo ./uninstall-ipshield.sh --apply
 ```
 
-`--apply` removes ipshield rules, ipsets and project-owned components (timer, services, rsyslog filter, logrotate, `nftables.service` drop-in, `before.rules` lines) without further prompts, then asks separately whether to remove `/etc/ipshield.conf`, the cache directories and the log files. The firewall and packages are never uninstalled.
+`--apply` removes ipshield rules, ipsets and project-owned components (timer, services, manager agent and its files, rsyslog filter, logrotate, `nftables.service` drop-in, `before.rules` lines) without further prompts, then asks separately whether to remove `/etc/ipshield.conf`, the cache directories and the log files. The firewall and packages are never uninstalled.
 
 ### Manual firewall rules (advanced)
 
@@ -375,6 +417,10 @@ sudo systemctl start ipshield.service
 | `SOURCE_CACHE_DIR` | `/var/lib/ipshield/sources` | Répertoire du cache last-known-good par source (fallback si une source échoue ou rétrécit). |
 | `SOURCE_MIN_RATIO` | `0.5` | Sous cette fraction du dernier bon comptage, la source est considérée dégradée et sa copie en cache est utilisée (`0` désactive). |
 | `SOURCE_CACHE_MAX_AGE` | `14` | Âge du cache (jours) au-delà duquel les nouvelles données sont acceptées même dégradées. |
+| `MANAGER_EXEMPT` | `1` | `0` ignore les exemptions envoyées par le [manager](#agent-du-manager). |
+| `MANAGER_EXEMPT_MIN_PREFIX` | `24` | Les exemptions plus larges que ce préfixe sont rejetées (`/0` l'est toujours). |
+| `MANAGER_DIR` | `/var/lib/ipshield/manager` | Règles reçues du manager. |
+| `STATUS_FILE` | `/var/lib/ipshield/status` | Résultat du dernier refresh, lu par l'agent. |
 
 Toutes les variables sont documentées inline dans `ipshield.conf.example`.
 
@@ -422,6 +468,43 @@ Au prochain run, `update-ipshield.sh` crée `${SET_NAME}-allow` via swap atomiqu
 
 > **Garde-fou anti-typo** : par défaut, tout préfixe `< /8` est refusé (`WHITELIST_MIN_PREFIX=8`). Bloque le piège classique d'un `0.0.0.0/0` accidentel. Abaisser `WHITELIST_MIN_PREFIX` explicitement pour autoriser un préfixe plus large.
 
+### Agent du manager
+
+Facultatif. `agent-ipshield.sh` rattache le serveur à un manager ipshield (une console web distincte, qui ne fait pas partie de ce dépôt), qui **complète** la configuration locale avec ses listes (`https://` uniquement), ses blocages et ses exemptions. Il ne remplace jamais `/etc/ipshield.conf`, n'exécute aucune commande sur le serveur et n'ajoute aucun nouveau type de règle au firewall. Sans lui, ipshield se comporte comme décrit ci-dessus.
+
+**Avant de rattacher, mettez votre IP d'administration dans `WHITELIST`** et rafraîchissez : en dehors de la whitelist, rien n'empêche le manager de la bloquer.
+
+```bash
+sudo systemctl start ipshield.service          # après avoir modifié WHITELIST
+sudo ./agent-ipshield.sh join https://manager.example.com
+```
+
+`join` nécessite un ipshield installé (`setup-ipshield.sh`) et demande le code de rattachement affiché par la console (usage unique, valable 15 minutes). Le code se saisit à l'invite, jamais en argument. Options : `--interval MIN` (1-1440, défaut 5) et `--ca FILE` (certificat PEM d'une autorité privée). L'unité `ipshield-agent.timer` exécute le script depuis le clone : ne le déplacez pas (après un déplacement, `leave` puis `join`).
+
+À chaque échange, l'agent envoie : version d'ipshield, nom d'hôte, résultat du dernier refresh, URL des listes et whitelist locales, sources en échec, nombre de paquets rejetés et les 50 couples IP source / port / protocole les plus fréquents des logs (un échantillon quand `LOG_LIMIT` s'applique). Quand les règles changent, il lance `ipshield.service`.
+
+- **Délai :** un changement prend quelques minutes (échange suivant plus un refresh complet).
+- **Les connexions établies ne sont pas coupées :** seules les nouvelles connexions sont bloquées.
+- **Les blocages** passent par les mêmes filtres que les listes : les plages réservées et les préfixes plus courts que `BLOCKLIST_MIN_PREFIX` sont rejetés.
+- **Les exemptions** lèvent seulement le blocage d'ipshield ; le reste du firewall s'applique toujours (contrairement à `WHITELIST`). Aucune règle `ACCEPT` n'est ajoutée. Voir `MANAGER_EXEMPT` et `MANAGER_EXEMPT_MIN_PREFIX`.
+- **Manager injoignable :** les dernières règles restent en vigueur, et les entrées expirent toujours à échéance.
+- **Serveur révoqué dans la console :** les exemptions sont retirées, les listes et blocages sont gardés jusqu'à `leave`.
+
+| Fichier | Contenu |
+|---|---|
+| `/etc/ipshield-agent/` | URL du manager et jeton du serveur (root seul) |
+| `/var/lib/ipshield/manager/` | Règles reçues |
+| `/var/lib/ipshield/status` | Résultat du dernier refresh |
+| `/var/lib/ipshield/agent.state` | Relevés du dernier échange réussi |
+
+Suivez l'agent avec `journalctl -u ipshield-agent.service`. Pour détacher :
+
+```bash
+sudo ./agent-ipshield.sh leave
+```
+
+`leave` retire le jeton, les units de l'agent et tout ce qui a été reçu du manager, puis rafraîchit la blocklist ; révoquez aussi le serveur dans la console.
+
 ### Scripts
 
 | Script | Rôle |
@@ -430,6 +513,7 @@ Au prochain run, `update-ipshield.sh` crée `${SET_NAME}-allow` via swap atomiqu
 | `setup-ipshield.sh` | Installation interactive du firewall + timer systemd + rsyslog/logrotate (idempotent) |
 | `lookup-ip.sh` | Recherche d'une IP dans les listes de blocage (diagnostic) |
 | `uninstall-ipshield.sh` | Désinstallation propre (dry-run par défaut, `--apply` pour exécuter) |
+| `agent-ipshield.sh` | Rattacher le serveur à un manager ipshield (`join`, `sync`, `leave`) |
 
 ### Sources de blocage
 
@@ -485,7 +569,7 @@ sudo ./uninstall-ipshield.sh
 sudo ./uninstall-ipshield.sh --apply
 ```
 
-`--apply` retire les règles ipshield, les ipsets et les composants project-owned (timer, services, filtre rsyslog, logrotate, drop-in `nftables.service`, lignes dans `before.rules`) sans prompt supplémentaire, puis demande séparément si retirer `/etc/ipshield.conf`, les caches et les fichiers de logs. Le firewall et les paquets ne sont jamais désinstallés.
+`--apply` retire les règles ipshield, les ipsets et les composants project-owned (timer, services, agent du manager et ses fichiers, filtre rsyslog, logrotate, drop-in `nftables.service`, lignes dans `before.rules`) sans prompt supplémentaire, puis demande séparément si retirer `/etc/ipshield.conf`, les caches et les fichiers de logs. Le firewall et les paquets ne sont jamais désinstallés.
 
 ### Règles firewall manuelles (avancé)
 

@@ -239,6 +239,18 @@ if [[ "$MANAGER_DIR" != /* ]] || [[ "$MANAGER_DIR" =~ [[:space:]] ]]; then
   echo "Error: MANAGER_DIR invalid ('$MANAGER_DIR'). Absolute path without whitespace expected." >&2
   exit 1
 fi
+# MANAGER_EXEMPT: 0 ignores the exemptions sent by the manager.
+# MANAGER_EXEMPT_MIN_PREFIX: rejects any exemption wider than this prefix.
+: "${MANAGER_EXEMPT:=1}"
+: "${MANAGER_EXEMPT_MIN_PREFIX:=24}"
+if ! [[ "$MANAGER_EXEMPT" =~ ^[01]$ ]]; then
+  echo "Error: MANAGER_EXEMPT invalid ('$MANAGER_EXEMPT'). Expected 0 or 1." >&2
+  exit 1
+fi
+if ! [[ "$MANAGER_EXEMPT_MIN_PREFIX" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$MANAGER_EXEMPT_MIN_PREFIX" -gt 32 ]; then
+  echo "Error: MANAGER_EXEMPT_MIN_PREFIX invalid ('$MANAGER_EXEMPT_MIN_PREFIX'). Integer 0-32 expected." >&2
+  exit 1
+fi
 # Upper bound on manager URLs: each one is a parallel download written to /run,
 # so an unbounded list would let a compromised manager exhaust the host.
 MANAGER_MAX_URLS=50
@@ -273,6 +285,9 @@ CURL_OPTS=( -fsSL --compressed --connect-timeout 10 --max-time 30 --max-filesize
 # download, and falls back to its last-known-good cache.
 MAX_DL_BYTES=67108864
 MANAGER_BLOCK_FILE="${TMP_DIR}/manager.block"
+MANAGER_EXEMPT_FILE="${TMP_DIR}/manager.exempt"
+# Validated exemptions in canonical form, each one a "nomatch" set entry.
+NOMATCH_FILE="${TMP_DIR}/nomatch"
 MANAGER_REJECTED_FILE="${TMP_DIR}/manager.rejected"
 
 if [ "${#TEMP_SET}" -gt 31 ]; then
@@ -324,7 +339,24 @@ _report_manager_rejects() {
   [ "$total" -le 5 ] || err "Warning: manager:   ... and $(fmt_num "$((total - 5))") more."
 }
 
-# Append the manager URLs to URLS and snapshot its block entries.
+# Snapshot a manager file of IPs/CIDRs ($1 -> $2) without its blank lines. Bare
+# IPs become /32 here so rejected lines can be found by comparing with the
+# parser output.
+_snapshot_manager_cidrs() {
+  sed -E -e '/^[[:space:]]*$/d' -e 's#^[0-9.]+$#&/32#' "$1" > "$2"
+}
+
+# Keep the lines of $1 that pass AWK_PROG (run with the -v assignment $3) and
+# have a prefix >= $4, write them to $2 and report the others as "$5" lines.
+_validate_manager_cidrs() {
+  { grep -aE '^[0-9.]+/[0-9]+$' "$1" || true; } \
+    | awk -v "$3" "$AWK_PROG" \
+    | awk -F/ -v min="$4" '$2 + 0 >= min + 0' > "$2"
+  grep -avxF -f "$2" "$1" > "$MANAGER_REJECTED_FILE" || true
+  _report_manager_rejects "$5"
+}
+
+# Append the manager URLs to URLS and snapshot its block entries and exemptions.
 # MANAGER_DIR/current is resolved once: the agent publishes a new revision by
 # switching that link, so every file read here belongs to the same revision.
 load_manager_files() {
@@ -384,11 +416,8 @@ load_manager_files() {
     fi
   fi
 
-  if [ -f "$dir/block" ]; then
-    # Bare IPs become /32 here so rejected lines can be found by comparing with
-    # the parser output.
-    sed -E -e '/^[[:space:]]*$/d' -e 's#^[0-9.]+$#&/32#' "$dir/block" > "$MANAGER_BLOCK_FILE"
-  fi
+  [ ! -f "$dir/block" ] || _snapshot_manager_cidrs "$dir/block" "$MANAGER_BLOCK_FILE"
+  [ ! -f "$dir/exempt" ] || _snapshot_manager_cidrs "$dir/exempt" "$MANAGER_EXEMPT_FILE"
   log "Manager files: revision $MANAGER_REVISION, $url_count additional URL(s)."
 }
 
@@ -1224,7 +1253,7 @@ if [ "$APPLY_ONLY" -eq 1 ]; then
   # Fallthrough: continue with the full pipeline below.
 fi
 
-# --- Manager URLs and block entries ---
+# --- Manager URLs, block entries and exemptions ---
 # MANAGER_URL_KEYS: keys of URLS that came from the manager.
 declare -a MANAGER_URL_KEYS=()
 load_manager_files
@@ -1515,10 +1544,8 @@ fi
 
 # --- Manager block entries (same parser and safeguards as external lists) ---
 if [ -s "$MANAGER_BLOCK_FILE" ]; then
-  { grep -aE '^[0-9.]+/[0-9]+$' "$MANAGER_BLOCK_FILE" || true; } \
-    | awk -v min_prefix="$BLOCKLIST_MIN_PREFIX" "$AWK_PROG" > "${TMP_DIR}/src.manager"
-  grep -avxF -f "${TMP_DIR}/src.manager" "$MANAGER_BLOCK_FILE" > "$MANAGER_REJECTED_FILE" || true
-  _report_manager_rejects "block"
+  _validate_manager_cidrs "$MANAGER_BLOCK_FILE" "${TMP_DIR}/src.manager" \
+    "min_prefix=$BLOCKLIST_MIN_PREFIX" 0 "block"
   log "Manager block entries: $(fmt_num "$(wc -l < "${TMP_DIR}/src.manager")") accepted."
 fi
 
@@ -1537,15 +1564,62 @@ if [ "$entries_count" -lt "$MIN_ENTRIES" ]; then
   exit 1
 fi
 
+# --- Manager exemptions ---
+# An exemption lifts the ipshield block only: no ACCEPT rule is involved, the
+# rest of the firewall still applies. In a hash:net set the most specific prefix
+# wins, so the blocked entries contained in an exempted range are removed, and
+# the range itself is added as "nomatch" to cut a hole in any wider blocked one.
+# Done after the MIN_ENTRIES check, which is about the health of the sources.
+exempt_count=0
+: > "$NOMATCH_FILE"
+if [ -s "$MANAGER_EXEMPT_FILE" ] && [ "$MANAGER_EXEMPT" -eq 0 ]; then
+  log "Manager exemptions ignored (MANAGER_EXEMPT=0)."
+elif [ -s "$MANAGER_EXEMPT_FILE" ]; then
+  # Reserved ranges are accepted: they are never blocked, so exempting one has no
+  # effect. /0 is always refused: hash:net cannot store it.
+  exempt_min="$MANAGER_EXEMPT_MIN_PREFIX"
+  [ "$exempt_min" -gt 0 ] || exempt_min=1
+  _validate_manager_cidrs "$MANAGER_EXEMPT_FILE" "${TMP_DIR}/exempt.valid" \
+    "allow_bogons=1" "$exempt_min" "exempt"
+  # Clear the host bits, as ipset does, so that duplicates are counted once.
+  awk -F'[./]' '{
+    size = 2 ^ (32 - $5)
+    n = int(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4) / size) * size
+    print int(n / 16777216) "." int(n / 65536) % 256 "." int(n / 256) % 256 "." n % 256 "/" $5
+  }' "${TMP_DIR}/exempt.valid" | sort -u > "$NOMATCH_FILE"
+  exempt_count="$(wc -l < "$NOMATCH_FILE")"
+
+  if [ "$exempt_count" -gt 0 ]; then
+    # One hash lookup per exempted prefix length instead of one interval test
+    # per exemption: the blocklist can hold a million entries. The key is
+    # formatted explicitly because mawk may round large numbers.
+    awk -F'[./]' '
+      { ip = $1 * 16777216 + $2 * 65536 + $3 * 256 + $4 }
+      FNR == NR { size[$5 + 0] = 2 ^ (32 - $5); exempt[$5 + 0, sprintf("%.0f", ip)] = 1; next }
+      {
+        for (p in size)
+          if (p + 0 <= $5 + 0 && ((p + 0, sprintf("%.0f", int(ip / size[p]) * size[p])) in exempt)) next
+        print
+      }
+    ' "$NOMATCH_FILE" "$UNIQ_FILE" > "${UNIQ_FILE}.kept"
+    mv "${UNIQ_FILE}.kept" "$UNIQ_FILE"
+  fi
+  kept_count="$(wc -l < "$UNIQ_FILE")"
+  log "Manager exemptions: $(fmt_num "$exempt_count") accepted, $(fmt_num "$((entries_count - kept_count))") blocked entry(ies) removed."
+  entries_count="$kept_count"
+fi
+
 # --- Compute hashsize / maxelem ---
-calc_maxelem=$(( entries_count + entries_count / 4 + 10000 ))
+# Exemptions are set members too.
+members_count=$(( entries_count + exempt_count ))
+calc_maxelem=$(( members_count + members_count / 4 + 10000 ))
 if [ "$calc_maxelem" -lt "$BASE_MAXELEM" ]; then
   IPSET_MAXELEM="$BASE_MAXELEM"
 else
   IPSET_MAXELEM="$calc_maxelem"
 fi
 
-target_hs=$(( (entries_count + 3) / 4 ))
+target_hs=$(( (members_count + 3) / 4 ))
 hs=1024
 while [ "$hs" -lt "$target_hs" ]; do
   hs=$((hs * 2))
@@ -1565,7 +1639,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if ipset list -n 2>/dev/null | awk -v s="$SET_NAME" '$0==s{found=1} END{exit(found?0:1)}'; then
     # Pipe straight to file (avoids holding 1M+ entries in a variable)
     ipset list "$SET_NAME" 2>/dev/null \
-      | awk '/^Members:/{p=1;next} p{x=$1; if (x!="" && index(x,"/")==0) x=x"/32"; if (x!="") print x}' \
+      | awk '/^Members:/{p=1;next} p && !/ nomatch$/{x=$1; if (x!="" && index(x,"/")==0) x=x"/32"; if (x!="") print x}' \
       | sort -u > "${TMP_DIR}/old_members"
     added="$(comm -13 "${TMP_DIR}/old_members" "$UNIQ_FILE" | wc -l)"
     removed="$(comm -23 "${TMP_DIR}/old_members" "$UNIQ_FILE" | wc -l)"
@@ -1606,6 +1680,7 @@ fi
 {
   echo "create $TEMP_SET $IPSET_TYPE family $IPSET_FAMILY hashsize $IPSET_HASHSIZE maxelem $IPSET_MAXELEM"
   awk -v set="$TEMP_SET" '{print "add " set " " $1 " -exist"}' "$UNIQ_FILE"
+  awk -v set="$TEMP_SET" '{print "add " set " " $1 " nomatch -exist"}' "$NOMATCH_FILE"
 } > "$TMP_FILE"
 
 if [ "$(wc -l < "$TMP_FILE")" -le 1 ]; then
@@ -1619,7 +1694,7 @@ if [ "$VERBOSE" -eq 1 ]; then
     member_count="$(echo "$set_header" | awk -F': ' '/Number of entries/{print $2+0; exit}')"
     if [ "$member_count" -gt 0 ]; then
       ipset list "$SET_NAME" 2>/dev/null \
-        | awk '/^Members:/{p=1;next} p{x=$1; if (x!="" && index(x,"/")==0) x=x"/32"; if (x!="") print x}' \
+        | awk '/^Members:/{p=1;next} p && !/ nomatch$/{x=$1; if (x!="" && index(x,"/")==0) x=x"/32"; if (x!="") print x}' \
         | sort -u > "${TMP_DIR}/old_members"
       added="$(comm -13 "${TMP_DIR}/old_members" "$UNIQ_FILE" | wc -l)"
       removed="$(comm -23 "${TMP_DIR}/old_members" "$UNIQ_FILE" | wc -l)"
@@ -1645,7 +1720,7 @@ ipset swap "$SET_NAME" "$TEMP_SET"
 ipset destroy "$TEMP_SET"
 
 total="$(ipset list -t "$SET_NAME" 2>/dev/null | awk -F': ' '/Number of entries/{print $2; exit}')"
-log "Total blocked IPs: $(fmt_num "$total")"
+log "Total blocked IPs: $(fmt_num "$((total - exempt_count))")"
 
 # --- Whitelist: atomic build/swap if non-empty ---
 WL_SET_EXISTS=0

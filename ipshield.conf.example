@@ -135,3 +135,14 @@ LOOKUP_CACHE_TTL=21600
 SOURCE_CACHE_DIR="/var/lib/ipshield/sources"
 SOURCE_MIN_RATIO=0.5
 SOURCE_CACHE_MAX_AGE=14
+
+# --- Exemptions sent by the ipshield manager ---
+# Only used when this server is attached to an ipshield manager. An exempted IP
+# is no longer blocked by ipshield, but the rest of the firewall still applies
+# (unlike WHITELIST above, which bypasses the entire firewall).
+# MANAGER_EXEMPT: 1 = apply the exemptions, 0 = ignore them.
+# MANAGER_EXEMPT_MIN_PREFIX: rejects any exemption with a shorter prefix, i.e. a
+#                   wider range. Default 24 (at most 256 addresses per entry).
+#                   Integer 0-32; /0 is always rejected.
+MANAGER_EXEMPT=1
+MANAGER_EXEMPT_MIN_PREFIX=24

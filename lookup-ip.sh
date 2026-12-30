@@ -148,6 +148,25 @@ if ! [[ "$LOOKUP_CACHE_TTL" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# --- Manager files validation (same as update-ipshield.sh) ---
+: "${MANAGER_DIR:=/var/lib/ipshield/manager}"
+if [[ "$MANAGER_DIR" != /* ]] || [[ "$MANAGER_DIR" =~ [[:space:]] ]]; then
+  echo "Error: MANAGER_DIR invalid ('$MANAGER_DIR'). Absolute path without whitespace expected." >&2
+  exit 1
+fi
+# MANAGER_EXEMPT: 0 ignores the exemptions sent by the manager.
+# MANAGER_EXEMPT_MIN_PREFIX: rejects any exemption wider than this prefix.
+: "${MANAGER_EXEMPT:=1}"
+: "${MANAGER_EXEMPT_MIN_PREFIX:=24}"
+if ! [[ "$MANAGER_EXEMPT" =~ ^[01]$ ]]; then
+  echo "Error: MANAGER_EXEMPT invalid ('$MANAGER_EXEMPT'). Expected 0 or 1." >&2
+  exit 1
+fi
+if ! [[ "$MANAGER_EXEMPT_MIN_PREFIX" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$MANAGER_EXEMPT_MIN_PREFIX" -gt 32 ]; then
+  echo "Error: MANAGER_EXEMPT_MIN_PREFIX invalid ('$MANAGER_EXEMPT_MIN_PREFIX'). Integer 0-32 expected." >&2
+  exit 1
+fi
+
 # --- Functions ---
 log() { echo "$*"; }
 err() { echo "$*" >&2; }
@@ -232,6 +251,59 @@ else
 fi
 cleanup() { rm -rf -- "$TMP_DIR" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
+
+# --- Manager files (optional, written by the ipshield manager agent) ---
+# Same files, checks and URL rules as update-ipshield.sh, which reports the
+# rejected lines: here they are skipped silently. These files are DATA, never
+# sourced or evaluated. A non-root user normally cannot read them.
+MANAGER_MAX_URLS=50
+declare -a MANAGER_URL_KEYS=()
+
+# True if $1 is a directory only root can modify.
+_is_root_only_dir() {
+  local owner perms
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  owner="$(stat -c '%u' "$1")" && perms="$(stat -c '%a' "$1")" || return 1
+  [ "$owner" = "0" ] && (( (8#$perms & 022) == 0 ))
+}
+
+load_manager_files() {
+  local base dir url next file
+  local -a keys=()
+  local -A seen=()
+
+  [ -e "$MANAGER_DIR/current" ] || [ -L "$MANAGER_DIR/current" ] || return 0
+  base="$(readlink -f "$MANAGER_DIR" || true)"
+  dir="$(readlink -f "$MANAGER_DIR/current" || true)"
+  if [ -z "$dir" ] || [ "${dir%/*}" != "$base" ] \
+     || ! _is_root_only_dir "$base" || ! _is_root_only_dir "$dir"; then
+    err "Warning: manager files in $MANAGER_DIR ignored (missing, outside this directory, not owned by root, or group/world-writable)."
+    return 0
+  fi
+
+  if [ -r "$dir/urls" ]; then
+    for url in "${URLS[@]}"; do
+      [ -z "$url" ] || seen["$url"]=1
+    done
+    while IFS= read -r url || [ -n "$url" ]; do
+      [[ "$url" =~ ^https://[A-Za-z0-9._~:/?#@!\$\&\'\(\)*+,\;=%-]+$ ]] || continue
+      [ -z "${seen["$url"]:-}" ] || continue
+      [ "${#MANAGER_URL_KEYS[@]}" -lt "$MANAGER_MAX_URLS" ] || break
+      seen["$url"]=1
+      # URLS may be sparse: append after its last key.
+      keys=("${!URLS[@]}")
+      next=$(( keys[${#keys[@]} - 1] + 1 ))
+      URLS[next]="$url"
+      MANAGER_URL_KEYS[next]=1
+    done < "$dir/urls"
+  fi
+
+  for file in block exempt; do
+    [ -r "$dir/$file" ] || continue
+    grep -aE '^[0-9.]+(/[0-9]+)?$' "$dir/$file" > "${TMP_DIR}/manager.${file}" || true
+  done
+}
+load_manager_files
 
 LOOKUP_CACHE_DIR=""
 if [ "$LOOKUP_CACHE_TTL" -gt 0 ]; then
@@ -417,6 +489,25 @@ else
 fi
 echo ""
 
+# --- Manager exemption ---
+# Tells what the manager files ask for; the ipset status above is what is
+# currently applied (they differ until the next update-ipshield.sh run).
+exempt_match=""
+if [ "$MANAGER_EXEMPT" -eq 1 ] && [ -s "${TMP_DIR}/manager.exempt" ]; then
+  exempt_min="$MANAGER_EXEMPT_MIN_PREFIX"
+  [ "$exempt_min" -gt 0 ] || exempt_min=1
+  exempt_match="$(awk -v allow_bogons=1 "$AWK_PROG" "${TMP_DIR}/manager.exempt" \
+    | awk -F/ -v min="$exempt_min" '$2 + 0 >= min + 0' \
+    | awk -v target="$TARGET_IP" "$CIDR_MATCH_PROG")"
+fi
+if [ -n "$exempt_match" ]; then
+  echo "--- Manager exemption ---"
+  while IFS= read -r m; do
+    echo "  IP exempted by manager: $m (not blocked by ipshield; other firewall rules still apply)"
+  done <<< "$exempt_match"
+  echo ""
+fi
+
 # --- HTTP source warning ---
 for url in "${URLS[@]}"; do
   if [[ "$url" =~ ^http:// ]]; then
@@ -444,6 +535,8 @@ for i in "${!URLS[@]}"; do
     # aborts this subshell if curl or the pipe fails (including the SIGPIPE from
     # head truncating an oversized source), so a failed/truncated download is
     # neither cached below nor counted as a successful source by the wait loop.
+    # Manager URLs are restricted to HTTPS, redirects included.
+    [ -z "${MANAGER_URL_KEYS[$i]:-}" ] || CURL_OPTS+=( --proto '=https' )
     curl "${CURL_OPTS[@]}" "${URLS[$i]}" 2>/dev/null \
       | head -c "$MAX_DL_BYTES" > "${TMP_DIR}/dl.${i}"
     if [ -n "$cache_file" ]; then
@@ -532,8 +625,29 @@ for i in "${!URLS[@]}"; do
   fi
 done
 
+# Entries blocked individually from the manager
+if [ -s "${TMP_DIR}/manager.block" ]; then
+  total_checked=$((total_checked + 1))
+  matches="$(awk -v min_prefix="$BLOCKLIST_MIN_PREFIX" "$AWK_PROG" "${TMP_DIR}/manager.block" \
+    | awk -v target="$TARGET_IP" "$CIDR_MATCH_PROG")"
+  if [ -z "$matches" ]; then
+    echo "  Manager block entries : not found"
+  elif [ "$VERBOSE" -eq 1 ]; then
+    found_count=$((found_count + 1))
+    while IFS= read -r m; do
+      echo "  Manager block entries : FOUND -> $m"
+    done <<< "$matches"
+  else
+    found_count=$((found_count + 1))
+    echo "  Manager block entries : FOUND"
+  fi
+fi
+
 echo ""
 
 # --- Summary ---
 echo "--- Summary ---"
 echo "  IP found in ${found_count}/${total_checked} source(s)."
+if [ -n "$exempt_match" ]; then
+  echo "  IP exempted by manager: these sources do not block it."
+fi

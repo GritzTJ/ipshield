@@ -233,6 +233,13 @@ if ! [[ "$SOURCE_CACHE_MAX_AGE" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# --- Status file (outcome of the last refresh, read by the manager agent) ---
+: "${STATUS_FILE:=/var/lib/ipshield/status}"
+if [[ "$STATUS_FILE" != /* ]] || [[ "$STATUS_FILE" =~ [[:space:]] ]]; then
+  echo "Error: STATUS_FILE invalid ('$STATUS_FILE'). Absolute path without whitespace expected." >&2
+  exit 1
+fi
+
 # --- Manager files (optional, written by the ipshield manager agent) ---
 : "${MANAGER_DIR:=/var/lib/ipshield/manager}"
 if [[ "$MANAGER_DIR" != /* ]] || [[ "$MANAGER_DIR" =~ [[:space:]] ]]; then
@@ -304,7 +311,53 @@ log() { echo "$*"; logger -t "update-ipshield" "$*" 2>/dev/null || true; }
 err() { echo "$*" >&2; logger -t "update-ipshield" -p user.err "$*" 2>/dev/null || true; }
 fmt_num() { printf "%d" "$1" | sed ':a;s/\([0-9]\)\([0-9]\{3\}\)\($\| \)/\1 \2\3/;ta'; }
 
+# Status file state. STATUS_ARMED is only set once this run owns the lock, so
+# that a refused run or a dry-run never overwrites the status. RUN_OK is only
+# set on the last line: any other way out is a failure.
+STATUS_ARMED=0
+RUN_OK=0
+STATUS_ENTRIES=""
+SOURCE_FAILED=()
+
+# Print field $1 of the previous status if it matches $2, else 0.
+_status_previous() {
+  local value=""
+  if [ -f "$STATUS_FILE" ] && [ ! -L "$STATUS_FILE" ]; then
+    value="$(awk -v key="$1" '$1==key{print $2; exit}' "$STATUS_FILE" 2>/dev/null)" || value=""
+  fi
+  [[ "$value" =~ $2 ]] || value=0
+  printf '%s' "$value"
+}
+
+# Atomically replace the status file. $1: ok or fail.
+# "entries" and "applied_revision" describe what is in the set: a run that did
+# not get far enough to change them carries the previous values over.
+_write_status() {
+  local entries="$STATUS_ENTRIES" revision="$MANAGER_REVISION"
+  local content dir tmp url
+  [ -n "$entries" ] || entries="$(_status_previous entries '^[1-9][0-9]{0,17}$')"
+  [ "$1" = ok ] || revision="$(_status_previous applied_revision '^[1-9][0-9]{0,17}(\.[0-9a-f]{8})?$')"
+  content="time $(date +%s)
+result $1
+entries $entries
+applied_revision $revision"
+  for url in "${SOURCE_FAILED[@]}"; do
+    [[ "$url" =~ [[:space:][:cntrl:]] ]] || content+=$'\n'"source_failed $url"
+  done
+  dir="${STATUS_FILE%/*}"
+  mkdir -p "${dir:-/}" && tmp="$(mktemp -p "${dir:-/}" .status.XXXXXX)" || return 1
+  if ! { printf '%s\n' "$content" > "$tmp" && chmod 600 "$tmp" && mv -fT "$tmp" "$STATUS_FILE"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 cleanup() {
+  if [ "$STATUS_ARMED" -eq 1 ]; then
+    local result=fail
+    [ "$RUN_OK" -eq 0 ] || result=ok
+    _write_status "$result" || err "Warning: cannot write status file $STATUS_FILE."
+  fi
   rm -rf -- "$TMP_DIR" 2>/dev/null || true
   ipset destroy "$TEMP_SET" 2>/dev/null || true
   ipset destroy "$WL_TEMP_SET" 2>/dev/null || true
@@ -1196,6 +1249,10 @@ log "--- Update on $(date '+%Y-%m-%d %H:%M:%S %Z') [trigger: $trigger_label] ---
 
 exec 9>"$LOCK_FILE"
 flock -n 9 || { err "Error: another instance is already running."; exit 1; }
+# The --apply-only fast path refreshes nothing: it leaves the status alone.
+if [ "$DRY_RUN" -eq 0 ] && [ "$APPLY_ONLY" -eq 0 ]; then
+  STATUS_ARMED=1
+fi
 
 # Repair ufw rules before network access. If ufw/iptables-nft failed during
 # boot because ipsets were missing, this can restore firewall state before curl
@@ -1251,6 +1308,9 @@ if [ "$APPLY_ONLY" -eq 1 ]; then
     exit 0
   fi
   # Fallthrough: continue with the full pipeline below.
+  if [ "$DRY_RUN" -eq 0 ]; then
+    STATUS_ARMED=1
+  fi
 fi
 
 # --- Manager URLs, block entries and exemptions ---
@@ -1466,6 +1526,7 @@ for i in "${!URLS[@]}"; do
   fi
 
   if [ -n "$use_cache_reason" ]; then
+    SOURCE_FAILED+=("$url")
     if [ -f "$cache_file" ] && [ -s "$cache_file" ]; then
       cache_mtime="$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)"
       cache_age_days=$(( (now_ts - cache_mtime) / 86400 ))
@@ -1720,7 +1781,8 @@ ipset swap "$SET_NAME" "$TEMP_SET"
 ipset destroy "$TEMP_SET"
 
 total="$(ipset list -t "$SET_NAME" 2>/dev/null | awk -F': ' '/Number of entries/{print $2; exit}')"
-log "Total blocked IPs: $(fmt_num "$((total - exempt_count))")"
+STATUS_ENTRIES=$((total - exempt_count))
+log "Total blocked IPs: $(fmt_num "$STATUS_ENTRIES")"
 
 # --- Whitelist: atomic build/swap if non-empty ---
 WL_SET_EXISTS=0
@@ -1809,3 +1871,5 @@ if [ "$FW_APPLY_FAILED" -eq 1 ]; then
   err "  but blocking rules may be incomplete; the next run will retry."
   exit 1
 fi
+
+RUN_OK=1

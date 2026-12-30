@@ -34,6 +34,11 @@ UNIT_DIR="/etc/systemd/system"
 LOCAL_CONF="/etc/ipshield.conf"
 RUN_DIR="/run"
 MAX_RESPONSE_BYTES=1048576
+# The manager refuses reports over 256 KiB: the repeated lines stop before.
+MAX_REPORT_LIST_BYTES=200000
+# Seconds before trying again to apply a revision whose refresh did not succeed:
+# each attempt downloads every list.
+RETRY_DELAY=1800
 
 # --- State ---
 AGENT_URL=""
@@ -74,6 +79,26 @@ confirm() {
 # No credentials, query, whitespace, nor the {} [] that curl would expand.
 valid_url() {
   [[ "$1" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]
+}
+
+# True if only root can modify $1.
+root_only() {
+  local owner perms
+  owner="$(stat -c '%u' -- "$1")" && perms="$(stat -c '%a' -- "$1")" || return 1
+  [ "$owner" = 0 ] && (( (8#$perms & 022) == 0 ))
+}
+
+local_hostname() {
+  local name
+  name="$(uname -n)"
+  name="${name//[^A-Za-z0-9._-]/_}"
+  printf '%s\n' "${name:0:253}"
+}
+
+# One exchange at a time, and none while leaving. $1: seconds to wait.
+take_lock() {
+  exec 9> "$RUN_DIR/ipshield-agent.lock"
+  flock -w "$1" 9
 }
 
 # --- HTTP ---
@@ -171,25 +196,168 @@ remove_units() {
   return "$rc"
 }
 
+# --- Local configuration ---
+# Read what the agent needs from the local conf into $TMP_DIR/local, one
+# "key value" per line: manager_dir, status_file, local_url, local_whitelist.
+# The conf is only sourced in a subshell, under the checks of update-ipshield.sh.
+read_local_conf() {
+  : > "$TMP_DIR/local"
+  [ -f "$LOCAL_CONF" ] || return 0
+  if ! root_only "$LOCAL_CONF"; then
+    err "Warning: $LOCAL_CONF ignored (not owned by root, or group/world-writable)."
+    return 0
+  fi
+  (
+    URLS=()
+    WHITELIST=()
+    MANAGER_DIR=""
+    STATUS_FILE=""
+    # shellcheck source=/dev/null
+    . "$LOCAL_CONF" >/dev/null 2>&1
+    printf 'manager_dir %s\n' "${MANAGER_DIR//$'\n'/ }"
+    printf 'status_file %s\n' "${STATUS_FILE//$'\n'/ }"
+    # A value with a newline would forge other records.
+    for value in "${URLS[@]}"; do
+      [[ -z "$value" || "$value" =~ [[:space:][:cntrl:]] ]] || printf 'local_url %s\n' "$value"
+    done
+    for value in "${WHITELIST[@]}"; do
+      [[ -z "$value" || "$value" =~ [[:space:][:cntrl:]] ]] || printf 'local_whitelist %s\n' "$value"
+    done
+  ) > "$TMP_DIR/local" || err "Warning: $LOCAL_CONF could not be read completely."
+}
+
+# local_path KEY DEFAULT: a path as update-ipshield.sh sees it.
+local_path() {
+  local value
+  value="$(sed -n "s/^$1 //p" "$TMP_DIR/local")"
+  if [[ "$value" != /* ]] || [[ "$value" =~ [[:space:]] ]]; then
+    value="$2"
+  fi
+  printf '%s\n' "$value"
+}
+manager_dir() { local_path manager_dir /var/lib/ipshield/manager; }
+status_file() { local_path status_file /var/lib/ipshield/status; }
+
 # --- Files received from the manager ---
-# MANAGER_DIR as update-ipshield.sh sees it: the local conf may override it.
-manager_dir() {
-  local dir=""
-  local owner perms
-  if [ -f "$LOCAL_CONF" ]; then
-    owner="$(stat -c '%u' "$LOCAL_CONF")"
-    perms="$(stat -c '%a' "$LOCAL_CONF")"
-    if [ "$owner" = 0 ] && (( (8#$perms & 022) == 0 )); then
-      # shellcheck source=/dev/null
-      dir="$(. "$LOCAL_CONF" >/dev/null 2>&1; printf '%s' "${MANAGER_DIR:-}")" || dir=""
-    else
-      err "Warning: $LOCAL_CONF ignored (not owned by root, or group/world-writable)."
-    fi
+# Everything here is DATA received over the network: never sourced, evaluated
+# or passed to a command.
+
+# parse_rules FILE NOW OUT_DIR: write urls, block and exempt (one value per
+# line, without the entries expired at NOW), revision (the number) and rejected
+# (count of invalid lines). Fails if FILE is not one complete rules message.
+parse_rules() {
+  local name
+  [ -f "$1" ] || return 1
+  # A NUL would make the shell tools disagree on where a line ends.
+  [ "$(tr -d '\000' < "$1" | wc -c)" -eq "$(stat -c %s -- "$1")" ] || return 1
+  mkdir -p "$3" || return 1
+  for name in urls block exempt; do
+    : > "$3/$name" || return 1
+  done
+  awk -v now="$2" -v dir="$3" '
+    function is_cidr(s,   part, octet, i) {
+      if (s !~ /^[0-9.]+\/[0-9]+$/) return 0
+      split(s, part, "/")
+      if (length(part[2]) > 2 || part[2] + 0 > 32) return 0
+      if (split(part[1], octet, ".") != 4) return 0
+      for (i = 1; i <= 4; i++)
+        if (octet[i] !~ /^[0-9]+$/ || length(octet[i]) > 3 || octet[i] + 0 > 255) return 0
+      return 1
+    }
+    NR == 1 { if ($0 != "ipshield-rules 1") { bad = 1; exit } next }
+    ended { bad = 1; exit }
+    $0 == "end" { ended = 1; next }
+    $1 == "revision" {
+      if (revision != "" || $0 !~ /^revision [1-9][0-9]*$/ || length($2) > 18) { bad = 1; exit }
+      revision = $2
+      next
+    }
+    # Same characters as update-ipshield.sh: nothing that curl would expand.
+    $1 == "url" {
+      if (NF == 2 && $2 ~ /^https:\/\/[A-Za-z0-9._~:\/?#@!$&\047()*+,;=%-]+$/) print $2 > (dir "/urls")
+      else rejected++
+      next
+    }
+    $1 == "block" || $1 == "exempt" {
+      if (NF != 3 || !is_cidr($2) || $3 !~ /^[0-9]+$/ || length($3) > 12) rejected++
+      else if ($3 + 0 == 0 || $3 + 0 > now + 0) print $2 > (dir "/" $1)
+      next
+    }
+    END {
+      if (bad || !ended || revision == "") exit 1
+      print revision > (dir "/revision")
+      print rejected + 0 > (dir "/rejected")
+    }
+  ' "$1"
+}
+
+# Print the resolved MANAGER_DIR, created if needed. update-ipshield.sh ignores
+# it if others can write there, so nothing is written in that case.
+prepare_manager_dir() {
+  local dir base
+  dir="$(manager_dir)"
+  mkdir -p "$dir" && base="$(readlink -f "$dir")" || return 1
+  if ! root_only "$base"; then
+    err "Error: $dir is not owned by root, or is group/world-writable: rules not written."
+    return 1
   fi
-  if [[ "$dir" != /* ]] || [[ "$dir" =~ [[:space:]] ]]; then
-    dir="/var/lib/ipshield/manager"
+  printf '%s\n' "$base"
+}
+
+# Keep FILE as the last rules received. The temporary name is one that leave
+# removes (rev.*).
+store_rules() {
+  local base
+  base="$(prepare_manager_dir)" || return 1
+  cat < "$1" > "$base/rev.rules" && mv -fT "$base/rev.rules" "$base/rules"
+}
+
+# materialize_rules NOW: publish the stored rules, without the entries expired
+# at NOW, by switching the "current" link. Nothing changes if the content is the
+# same. The published revision carries a digest of the content, so that an
+# expiry also makes it differ from the applied one.
+materialize_rules() {
+  local base new old path name digest rejected
+  local parsed="$TMP_DIR/rules.parsed"
+  local changed=0
+
+  [ -e "$(manager_dir)/rules" ] || return 0
+  base="$(prepare_manager_dir)" || return 1
+  if ! parse_rules "$base/rules" "$1" "$parsed"; then
+    err "Error: $base/rules is damaged: keeping the current entries until the next exchange."
+    return 1
   fi
-  printf '%s\n' "$dir"
+  digest="$(cd "$parsed" && sha256sum urls block exempt | sha256sum)" || return 1
+  printf '%s.%s\n' "$(cat "$parsed/revision")" "${digest:0:8}" > "$parsed/revision.new" \
+    && mv -fT "$parsed/revision.new" "$parsed/revision" || return 1
+
+  for name in urls block exempt revision; do
+    cmp -s "$parsed/$name" "$base/current/$name" || changed=1
+  done
+  [ "$changed" -eq 1 ] || return 0
+
+  rejected="$(cat "$parsed/rejected")"
+  [ "$rejected" -eq 0 ] || err "Warning: $rejected invalid line(s) ignored in the rules received."
+  old="$(readlink -f "$base/current" || true)"
+  new="$(mktemp -d "$base/rev.XXXXXX")" || return 1
+  for name in urls block exempt revision; do
+    cat "$parsed/$name" > "$new/$name" || return 1
+  done
+  ln -sfn "${new##*/}" "$base/rev.link" && mv -fT "$base/rev.link" "$base/current" || return 1
+  log "Manager rules: revision $(cat "$new/revision")."
+  # The previous directory stays: a refresh may be reading it.
+  for path in "$base"/rev.*; do
+    [ "$path" = "$new" ] || [ "$path" = "$old" ] || rm -rf -- "$path"
+  done
+}
+
+# After a revocation: the exemptions go, the lists and blocks stay.
+drop_exemptions() {
+  local rules
+  rules="$(manager_dir)/rules"
+  [ -f "$rules" ] || return 0
+  sed '/^exempt /d' "$rules" > "$TMP_DIR/rules.revoked" || return 1
+  cmp -s "$TMP_DIR/rules.revoked" "$rules" || store_rules "$TMP_DIR/rules.revoked"
 }
 
 # Only what the agent creates is deleted (rules, current, rev.* and the
@@ -267,13 +435,12 @@ cmd_join() {
   read -rp "Enrolment code: " code || true
   code="${code%$'\r'}"
   [[ "$code" =~ ^[A-Za-z0-9-]{8,64}$ ]] || die "missing or malformed enrolment code."
-  hostname="$(uname -n)"
-  hostname="${hostname//[^A-Za-z0-9._-]/_}"
+  hostname="$(local_hostname)"
 
   AGENT_URL="$url"
   AGENT_CA="$ca"
   AGENT_TOKEN=""
-  printf 'ipshield-join 1\ncode %s\nhostname %s\nend\n' "$code" "${hostname:0:253}" > "$TMP_DIR/join.request"
+  printf 'ipshield-join 1\ncode %s\nhostname %s\nend\n' "$code" "$hostname" > "$TMP_DIR/join.request"
   status="$(http_post /api/agent/v1/join "$TMP_DIR/join.request" "$TMP_DIR/join.response")"
   case "$status" in
     200) ;;
@@ -303,8 +470,145 @@ cmd_join() {
 }
 
 # --- sync ---
+load_identity() {
+  local key value
+  if [ ! -f "$AGENT_DIR/agent.conf" ] || [ ! -f "$AGENT_DIR/token" ]; then
+    die "this server is not attached to a manager (see --help)."
+  fi
+  if ! root_only "$AGENT_DIR/agent.conf" || ! root_only "$AGENT_DIR/token"; then
+    die "$AGENT_DIR: files not owned by root, or group/world-writable."
+  fi
+  while IFS=' ' read -r key value; do
+    case "$key" in
+      url) AGENT_URL="$value" ;;
+      ca)  AGENT_CA="$value" ;;
+    esac
+  done < "$AGENT_DIR/agent.conf"
+  valid_url "$AGENT_URL" || die "invalid manager URL in $AGENT_DIR/agent.conf."
+  AGENT_TOKEN="$(cat "$AGENT_DIR/token")"
+  [[ "$AGENT_TOKEN" =~ ^[A-Za-z0-9_-]{43,512}$ ]] || die "invalid token in $AGENT_DIR/token."
+}
+
+# status_value KEY REGEX DEFAULT: a field of the last refresh status.
+status_value() {
+  local file value=""
+  file="$(status_file)"
+  if [ -f "$file" ]; then
+    value="$(awk -v key="$1" '$1 == key { print $2; exit }' "$file")" || value=""
+  fi
+  [[ "$value" =~ $2 ]] || value="$3"
+  printf '%s\n' "$value"
+}
+applied_revision() { status_value applied_revision '^[1-9][0-9]{0,17}(\.[0-9a-f]{8})?$' 0; }
+
+# Revision published for update-ipshield.sh; empty if none.
+current_revision() {
+  local file
+  file="$(manager_dir)/current/revision"
+  [ ! -f "$file" ] || head -n 1 "$file"
+}
+
+# Why the received rules are not fully applied, on one line; empty if they are.
+apply_problem() {
+  local dir revision rejected
+  local text=""
+  dir="$(manager_dir)"
+  revision="$(current_revision)"
+  if [ -e "$dir/current/attempted" ] && [ "$revision" != "$(applied_revision)" ]; then
+    text="revision $revision not applied, last refresh: $(status_value result '^(ok|fail)$' unknown)"
+  fi
+  if parse_rules "$dir/rules" 0 "$TMP_DIR/rules.check"; then
+    rejected="$(cat "$TMP_DIR/rules.check/rejected")"
+    [ "$rejected" -eq 0 ] || text+="${text:+; }$rejected invalid line(s) ignored in the rules received"
+  fi
+  printf '%s\n' "$text"
+}
+
+# build_report OUT: the report message of the protocol.
+build_report() {
+  local file problem
+  file="$(status_file)"
+  problem="$(apply_problem)"
+  {
+    echo "ipshield-report 1"
+    echo "version $(sed -n 's/^# ipshield v//p' "${BASH_SOURCE[0]}" | head -n 1)"
+    echo "hostname $(local_hostname)"
+    echo "refresh_time $(status_value time '^[0-9]{1,18}$' 0)"
+    echo "refresh_result $(status_value result '^(ok|fail)$' unknown)"
+    echo "entries $(status_value entries '^[0-9]{1,18}$' 0)"
+    echo "applied_revision $(applied_revision)"
+    [ -z "$problem" ] || echo "apply_error $problem"
+    {
+      grep -a '^local_' "$TMP_DIR/local" || true
+      [ ! -f "$file" ] || grep -a '^source_failed ' "$file" || true
+    } | awk -v max="$MAX_REPORT_LIST_BYTES" '{ size += length($0) + 1 } size <= max'
+    echo "end"
+  } > "$1"
+}
+
+# Start a refresh if the published revision is not the applied one.
+refresh_if_needed() {
+  local now="$1"
+  local revision marker last
+  revision="$(current_revision)"
+  [ -n "$revision" ] && [ "$revision" != "$(applied_revision)" ] || return 0
+
+  marker="$(manager_dir)/current/attempted"
+  last="$(status_value time '^[0-9]{1,12}$' 0)"
+  if [ -e "$marker" ] && [ "$last" -le "$now" ] && [ "$((now - last))" -lt "$RETRY_DELAY" ]; then
+    err "Warning: revision $revision still not applied; next attempt $((RETRY_DELAY / 60)) minutes after the last one."
+    return 1
+  fi
+
+  # Starting a refresh already running only waits for its end, and it may have
+  # read the previous files.
+  if [ "$(systemctl is-active ipshield.service || true)" = activating ]; then
+    systemctl start ipshield.service || true
+    [ "$revision" != "$(applied_revision)" ] || return 0
+  fi
+  : > "$marker"
+  log "Applying revision $revision (this can take a few minutes)..."
+  if ! systemctl start ipshield.service || [ "$revision" != "$(applied_revision)" ]; then
+    err "Error: revision $revision was not applied. See /var/log/update-ipshield.log."
+    return 1
+  fi
+  log "Revision $revision applied."
+}
+
 cmd_sync() {
-  die "sync is not available yet."
+  local now status
+  local response="$TMP_DIR/sync.response"
+  local rc=0
+
+  [ $# -eq 0 ] || die "sync takes no argument."
+  load_identity
+  take_lock 0 || die "another exchange is running."
+  read_local_conf
+  now="$(date +%s)"
+
+  build_report "$TMP_DIR/sync.request"
+  status="$(http_post /api/agent/v1/sync "$TMP_DIR/sync.request" "$response")"
+  case "$status" in
+    200)
+      if ! parse_rules "$response" "$now" "$TMP_DIR/rules.check"; then
+        err "Error: invalid or truncated response from $AGENT_URL: keeping the previous rules."
+        rc=1
+      else
+        store_rules "$response" || rc=1
+      fi ;;
+    410)
+      err "Error: this server was revoked: exemptions are removed, lists and blocks are kept. Run '$0 leave' to detach it."
+      drop_exemptions || err "Error: the exemptions could not be removed."
+      rc=1 ;;
+    401) err "Error: token refused by $AGENT_URL: keeping the previous rules."; rc=1 ;;
+    000) err "Error: no valid response from $AGENT_URL: keeping the previous rules."; rc=1 ;;
+    *)   err "Error: unexpected response from $AGENT_URL (HTTP $status): keeping the previous rules."; rc=1 ;;
+  esac
+
+  # Also without a valid response: entries expire on time.
+  materialize_rules "$now" || rc=1
+  refresh_if_needed "$now" || rc=1
+  return "$rc"
 }
 
 # --- leave ---
@@ -314,6 +618,7 @@ cmd_leave() {
   local rc=0
 
   [ $# -eq 0 ] || die "leave takes no argument."
+  read_local_conf
   mdir="$(manager_dir)"
   for path in "$AGENT_DIR" "$UNIT_DIR/ipshield-agent.timer" "$UNIT_DIR/ipshield-agent.service" "$mdir"; do
     [ ! -e "$path" ] || found=1
@@ -329,6 +634,7 @@ cmd_leave() {
 
   # Units first: a running exchange could write the files again.
   remove_units || { err "Warning: some agent units could not be stopped or removed."; rc=1; }
+  take_lock 600 || { err "Warning: an exchange started by hand is still running."; rc=1; }
   remove_agent_dir || { err "Warning: $AGENT_DIR could not be removed completely."; rc=1; }
   remove_manager_files "$mdir" || { err "Warning: $mdir could not be removed completely."; rc=1; }
 

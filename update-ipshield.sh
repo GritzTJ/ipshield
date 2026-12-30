@@ -318,6 +318,10 @@ STATUS_ARMED=0
 RUN_OK=0
 STATUS_ENTRIES=""
 SOURCE_FAILED=()
+# Manager lines this run left out, by status key: refused by validation
+# (rejected_*), or dropped by a setting or a limit (ignored_*).
+MANAGER_DISCARD_KEYS=(rejected_url ignored_url rejected_block rejected_exempt ignored_exempt)
+declare -A MANAGER_DISCARDED=()
 
 # Print field $1 of the previous status if it matches $2, else 0.
 _status_previous() {
@@ -330,17 +334,23 @@ _status_previous() {
 }
 
 # Atomically replace the status file. $1: ok or fail.
-# "entries" and "applied_revision" describe what is in the set: a run that did
-# not get far enough to change them carries the previous values over.
+# "entries", "applied_revision" and the discarded counts (absent if 0) describe
+# what is in the set: a failed run carries over the previous values of those it
+# did not change.
 _write_status() {
   local entries="$STATUS_ENTRIES" revision="$MANAGER_REVISION"
-  local content dir tmp url
+  local content dir tmp url key count
   [ -n "$entries" ] || entries="$(_status_previous entries '^[1-9][0-9]{0,17}$')"
   [ "$1" = ok ] || revision="$(_status_previous applied_revision '^[1-9][0-9]{0,17}(\.[0-9a-f]{8})?$')"
   content="time $(date +%s)
 result $1
 entries $entries
 applied_revision $revision"
+  for key in "${MANAGER_DISCARD_KEYS[@]}"; do
+    count="${MANAGER_DISCARDED[$key]:-0}"
+    [ "$1" = ok ] || count="$(_status_previous "$key" '^[1-9][0-9]{0,17}$')"
+    [ "$count" -eq 0 ] || content+=$'\n'"$key $count"
+  done
   for url in "${SOURCE_FAILED[@]}"; do
     [[ "$url" =~ [[:space:][:cntrl:]] ]] || content+=$'\n'"source_failed $url"
   done
@@ -380,11 +390,13 @@ _is_root_only_dir() {
 
 # Summarise the lines of $MANAGER_REJECTED_FILE: one log entry per line would
 # let a hostile file flood the journal. %q neutralises control characters.
+# $1: url, block or exempt.
 _report_manager_rejects() {
   local what="$1"
   local total line
   [ -s "$MANAGER_REJECTED_FILE" ] || return 0
   total="$(wc -l < "$MANAGER_REJECTED_FILE")"
+  MANAGER_DISCARDED["rejected_$what"]="$total"
   err "Warning: manager: $(fmt_num "$total") $what line(s) rejected:"
   while IFS= read -r line; do
     err "Warning: manager:   $(printf '%q' "${line:0:200}")"
@@ -452,8 +464,9 @@ load_manager_files() {
       fi
       [ -z "${seen["$url"]:-}" ] || continue
       if [ "$url_count" -ge "$MANAGER_MAX_URLS" ]; then
-        over_limit=1
-        break
+        seen["$url"]=1
+        over_limit=$((over_limit + 1))
+        continue
       fi
       seen["$url"]=1
       # URLS may be sparse: append after its last key.
@@ -463,9 +476,10 @@ load_manager_files() {
       MANAGER_URL_KEYS[next]=1
       url_count=$((url_count + 1))
     done < "$dir/urls"
-    _report_manager_rejects "URL"
-    if [ "$over_limit" -eq 1 ]; then
-      err "Warning: manager: more than $MANAGER_MAX_URLS URLs received; the others are ignored."
+    _report_manager_rejects "url"
+    if [ "$over_limit" -gt 0 ]; then
+      MANAGER_DISCARDED[ignored_url]="$over_limit"
+      err "Warning: manager: more than $MANAGER_MAX_URLS URLs received; the other $(fmt_num "$over_limit") are ignored."
     fi
   fi
 
@@ -1665,6 +1679,7 @@ fi
 exempt_count=0
 : > "$NOMATCH_FILE"
 if [ -s "$MANAGER_EXEMPT_FILE" ] && [ "$MANAGER_EXEMPT" -eq 0 ]; then
+  MANAGER_DISCARDED[ignored_exempt]="$(wc -l < "$MANAGER_EXEMPT_FILE")"
   log "Manager exemptions ignored (MANAGER_EXEMPT=0)."
 elif [ -s "$MANAGER_EXEMPT_FILE" ]; then
   # Reserved ranges are accepted: they are never blocked, so exempting one has no

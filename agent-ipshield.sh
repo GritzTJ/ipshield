@@ -538,6 +538,14 @@ last_attempt() {
 # Changes each time update-ipshield.sh replaces the status file.
 status_identity() { stat -c '%i %.Y' "$(status_file)" 2>/dev/null || true; }
 
+# discarded KEY TEXT: "; N TEXT" if the last applied revision has N > 0 lines
+# counted under KEY by update-ipshield.sh.
+discarded() {
+  local count
+  count="$(status_value "$1" '^[1-9][0-9]{0,17}$' 0)"
+  [ "$count" -eq 0 ] || printf '; %s %s' "$count" "$2"
+}
+
 # Why the received rules are not fully applied, on one line; empty if they are.
 apply_problem() {
   local dir revision rejected attempt
@@ -550,6 +558,15 @@ apply_problem() {
     else
       text="revision $revision not applied, last refresh: $(status_value result '^(ok|fail)$' unknown)"
     fi
+  elif [ -n "$revision" ] && [ "$revision" = "$(applied_revision)" ]; then
+    text="$(
+      discarded rejected_block "block(s) refused by this server (reserved range, or wider than BLOCKLIST_MIN_PREFIX)"
+      discarded rejected_exempt "exemption(s) refused by this server (wider than MANAGER_EXEMPT_MIN_PREFIX)"
+      discarded ignored_exempt "exemption(s) ignored by this server (MANAGER_EXEMPT=0)"
+      discarded rejected_url "list URL(s) refused by this server"
+      discarded ignored_url "list URL(s) ignored by this server (over its limit)"
+    )"
+    text="${text#; }"
   fi
   if parse_rules "$dir/rules" 0 "$TMP_DIR/rules.check"; then
     rejected="$(cat "$TMP_DIR/rules.check/rejected")"

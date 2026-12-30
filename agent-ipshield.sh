@@ -33,6 +33,13 @@ AGENT_DIR="/etc/ipshield-agent"
 UNIT_DIR="/etc/systemd/system"
 LOCAL_CONF="/etc/ipshield.conf"
 RUN_DIR="/run"
+# Readings of the last successful exchange, to report only what is new.
+STATE_FILE="/var/lib/ipshield/agent.state"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
+# Chains that can hold the ipshield DROP rules (INPUT_direct: firewalld with its
+# iptables backend).
+DROP_CHAINS=(INPUT INPUT_direct DOCKER-USER ufw-before-input)
+TOP_MAX=50
 MAX_RESPONSE_BYTES=1048576
 # The manager refuses reports over 256 KiB: the repeated lines stop before.
 MAX_REPORT_LIST_BYTES=200000
@@ -198,7 +205,8 @@ remove_units() {
 
 # --- Local configuration ---
 # Read what the agent needs from the local conf into $TMP_DIR/local, one
-# "key value" per line: manager_dir, status_file, local_url, local_whitelist.
+# "key value" per line: manager_dir, status_file, set_name, local_url,
+# local_whitelist.
 # The conf is only sourced in a subshell, under the checks of update-ipshield.sh.
 read_local_conf() {
   : > "$TMP_DIR/local"
@@ -212,10 +220,12 @@ read_local_conf() {
     WHITELIST=()
     MANAGER_DIR=""
     STATUS_FILE=""
+    SET_NAME=""
     # shellcheck source=/dev/null
     . "$LOCAL_CONF" >/dev/null 2>&1
     printf 'manager_dir %s\n' "${MANAGER_DIR//$'\n'/ }"
     printf 'status_file %s\n' "${STATUS_FILE//$'\n'/ }"
+    printf 'set_name %s\n' "${SET_NAME//$'\n'/ }"
     # A value with a newline would forge other records.
     for value in "${URLS[@]}"; do
       [[ -z "$value" || "$value" =~ [[:space:][:cntrl:]] ]] || printf 'local_url %s\n' "$value"
@@ -237,6 +247,12 @@ local_path() {
 }
 manager_dir() { local_path manager_dir /var/lib/ipshield/manager; }
 status_file() { local_path status_file /var/lib/ipshield/status; }
+set_name() {
+  local value
+  value="$(sed -n 's/^set_name //p' "$TMP_DIR/local")"
+  [[ "$value" =~ ^[a-zA-Z0-9_-]{1,31}$ ]] || value=blacklist
+  printf '%s\n' "$value"
+}
 
 # --- Files received from the manager ---
 # Everything here is DATA received over the network: never sourced, evaluated
@@ -542,11 +558,117 @@ apply_problem() {
   printf '%s\n' "$text"
 }
 
+# --- Blocked traffic ---
+# state_value KEY: a field of the readings of the last successful exchange.
+state_value() {
+  [ ! -f "$STATE_FILE" ] || sed -n "s/^$1 //p" "$STATE_FILE" | head -n 1
+}
+
+# Print the packets dropped by ipshield since the last successful exchange, and
+# leave the new counters in $TMP_DIR/state.chains. The very first reading is only
+# a baseline. A counter lower than before, or a reboot, means it restarted at 0.
+count_drops() {
+  local set boot chain listing previous current
+  local first=0 rebooted=0 total=0
+  set="$(set_name)"
+  boot="$(cat "$BOOT_ID_FILE" 2>/dev/null || true)"
+  [ -f "$STATE_FILE" ] || first=1
+  [ "$first" -eq 1 ] || [ "$boot" = "$(state_value boot)" ] || rebooted=1
+  printf 'boot %s\n' "$boot" > "$TMP_DIR/state.chains"
+  for chain in "${DROP_CHAINS[@]}"; do
+    previous=""
+    [ "$rebooted" -eq 1 ] || previous="$(state_value "chain $chain")"
+    [[ "$previous" =~ ^[0-9]{1,18}$ ]] || previous=""
+    if ! listing="$(iptables -w 5 -nvxL "$chain" 2>/dev/null)"; then
+      # Absent, or unreadable this time: keep the baseline.
+      [ -z "$previous" ] || printf 'chain %s %s\n' "$chain" "$previous" >> "$TMP_DIR/state.chains"
+      continue
+    fi
+    current="$(printf '%s\n' "$listing" | awk -v set="$set" '
+      $3 == "DROP" && index($0 " ", " match-set " set " src ") { sum += $1 }
+      END { printf "%.0f\n", sum }')"
+    printf 'chain %s %s\n' "$chain" "$current" >> "$TMP_DIR/state.chains"
+    [ "$first" -eq 0 ] || continue
+    previous="${previous:-0}"
+    if [ "$current" -ge "$previous" ]; then
+      total=$((total + current - previous))
+    else
+      total=$((total + current))
+    fi
+  done
+  printf '%s\n' "$total"
+}
+
+# count_blocked JOURNAL_OPTION: count the kernel "BLOCKED:" lines by source,
+# destination port (0 if none) and protocol into $TMP_DIR/top.counts, and write
+# the journal position to $TMP_DIR/journal.cursor. Fails if journalctl does.
+count_blocked() {
+  : > "$TMP_DIR/journal.cursor"
+  journalctl -k -q --no-pager -o cat --show-cursor "$1" 2>/dev/null \
+    | awk -v cursor_file="$TMP_DIR/journal.cursor" '
+      /^-- cursor: / { print $3 > cursor_file; next }
+      index($0, "BLOCKED: ") != 1 { next }
+      {
+        # An ICMP error quotes the packet it answers between brackets.
+        sub(/\[.*/, "")
+        src = ""; port = "0"; proto = ""
+        for (i = 2; i <= NF; i++) {
+          if ($i ~ /^SRC=/) src = substr($i, 5)
+          else if ($i ~ /^PROTO=/) proto = substr($i, 7)
+          else if ($i ~ /^DPT=/) port = substr($i, 5)
+        }
+        if (src !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+        if (proto !~ /^[A-Za-z0-9]+$/ || length(proto) > 10) next
+        if (port !~ /^[0-9]+$/ || port + 0 > 65535) port = "0"
+        count[src " " port " " proto]++
+      }
+      END { for (key in count) print count[key], key }' > "$TMP_DIR/top.counts"
+}
+
+# Print the "top" lines of the report for what was logged since the last
+# successful exchange, and leave the journal position in $TMP_DIR/state.journal.
+# The log is rate limited (LOG_LIMIT): this is a sample.
+top_blocked() {
+  local cursor since now
+  local cursor_re='^[A-Za-z0-9=;_-]+$'
+  now="$(date +%s)"
+  cursor="$(state_value cursor)"
+  [[ "$cursor" =~ $cursor_re ]] || cursor=""
+  since="$(state_value since)"
+  if [[ "$since" =~ ^[0-9]{1,18}$ ]]; then since="@$since"; else since=-5min; fi
+
+  if [ -z "$cursor" ] || ! count_blocked "--after-cursor=$cursor"; then
+    if ! count_blocked "--since=$since"; then
+      err "Warning: the kernel journal cannot be read: no detail on blocked traffic."
+      [ ! -f "$STATE_FILE" ] || sed -n '/^cursor /p; /^since /p' "$STATE_FILE" > "$TMP_DIR/state.journal"
+      return 0
+    fi
+    cursor=""
+  fi
+  # No new line: journalctl may print no cursor.
+  [ ! -s "$TMP_DIR/journal.cursor" ] || cursor="$(head -n 1 "$TMP_DIR/journal.cursor")"
+  {
+    [ -z "$cursor" ] || printf 'cursor %s\n' "$cursor"
+    printf 'since %s\n' "$now"
+  } > "$TMP_DIR/state.journal"
+  sort -k1,1nr -k2,2 -k3,3n -k4,4 "$TMP_DIR/top.counts" \
+    | awk -v max="$TOP_MAX" 'NR <= max { print "top", $2, $3, $4, $1 }'
+}
+
+# Once the manager has the report: the next one starts from here.
+save_traffic_state() {
+  mkdir -p "${STATE_FILE%/*}" || return 1
+  cat "$TMP_DIR/state.chains" "$TMP_DIR/state.journal" | write_file "$STATE_FILE" 600
+}
+
 # build_report OUT: the report message of the protocol.
 build_report() {
-  local file problem
+  local file problem drops
   file="$(status_file)"
   problem="$(apply_problem)"
+  drops="$(count_drops)"
+  : > "$TMP_DIR/state.journal"
+  top_blocked > "$TMP_DIR/top"
   {
     echo "ipshield-report 1"
     echo "version $(sed -n 's/^# ipshield v//p' "${BASH_SOURCE[0]}" | head -n 1)"
@@ -560,6 +682,8 @@ build_report() {
       grep -a '^local_' "$TMP_DIR/local" || true
       [ ! -f "$file" ] || grep -a '^source_failed ' "$file" || true
     } | awk -v max="$MAX_REPORT_LIST_BYTES" '{ size += length($0) + 1 } size <= max'
+    echo "drops $drops"
+    cat "$TMP_DIR/top"
     echo "end"
   } > "$1"
 }
@@ -625,6 +749,7 @@ cmd_sync() {
         rc=1
       else
         store_rules "$response" || rc=1
+        save_traffic_state || { err "Warning: $STATE_FILE not written: the next report will count this traffic again."; rc=1; }
       fi ;;
     410)
       err "Error: this server was revoked: exemptions are removed, lists and blocks are kept. Run '$0 leave' to detach it."
@@ -667,6 +792,7 @@ cmd_leave() {
   take_lock 600 || { err "Warning: an exchange started by hand is still running."; rc=1; }
   remove_agent_dir || { err "Warning: $AGENT_DIR could not be removed completely."; rc=1; }
   remove_manager_files "$mdir" || { err "Warning: $mdir could not be removed completely."; rc=1; }
+  rm -f -- "$STATE_FILE" || rc=1
 
   log "Refreshing the blocklist without the manager entries (this can take a few minutes)..."
   # A refresh already running may have read the manager files: starting it only

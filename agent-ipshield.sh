@@ -508,14 +508,32 @@ current_revision() {
   [ ! -f "$file" ] || head -n 1 "$file"
 }
 
+# When the refresh started for the current revision ended. 0: it did not run.
+# Fails if none was started.
+last_attempt() {
+  local file value
+  file="$(manager_dir)/current/attempted"
+  [ -e "$file" ] || return 1
+  value="$(head -n 1 "$file")"
+  [[ "$value" =~ ^[1-9][0-9]{0,11}$ ]] || value=0
+  printf '%s\n' "$value"
+}
+
+# Changes each time update-ipshield.sh replaces the status file.
+status_identity() { stat -c '%i %.Y' "$(status_file)" 2>/dev/null || true; }
+
 # Why the received rules are not fully applied, on one line; empty if they are.
 apply_problem() {
-  local dir revision rejected
+  local dir revision rejected attempt
   local text=""
   dir="$(manager_dir)"
   revision="$(current_revision)"
-  if [ -e "$dir/current/attempted" ] && [ "$revision" != "$(applied_revision)" ]; then
-    text="revision $revision not applied, last refresh: $(status_value result '^(ok|fail)$' unknown)"
+  if attempt="$(last_attempt)" && [ "$revision" != "$(applied_revision)" ]; then
+    if [ "$attempt" -eq 0 ]; then
+      text="revision $revision not applied yet, its refresh did not run (another one in progress, or invalid configuration)"
+    else
+      text="revision $revision not applied, last refresh: $(status_value result '^(ok|fail)$' unknown)"
+    fi
   fi
   if parse_rules "$dir/rules" 0 "$TMP_DIR/rules.check"; then
     rejected="$(cat "$TMP_DIR/rules.check/rejected")"
@@ -549,13 +567,13 @@ build_report() {
 # Start a refresh if the published revision is not the applied one.
 refresh_if_needed() {
   local now="$1"
-  local revision marker last
+  local revision marker last before
   revision="$(current_revision)"
   [ -n "$revision" ] && [ "$revision" != "$(applied_revision)" ] || return 0
 
   marker="$(manager_dir)/current/attempted"
-  last="$(status_value time '^[0-9]{1,12}$' 0)"
-  if [ -e "$marker" ] && [ "$last" -le "$now" ] && [ "$((now - last))" -lt "$RETRY_DELAY" ]; then
+  last="$(last_attempt)" || last=0
+  if [ "$last" -le "$now" ] && [ "$((now - last))" -lt "$RETRY_DELAY" ]; then
     err "Warning: revision $revision still not applied; next attempt $((RETRY_DELAY / 60)) minutes after the last one."
     return 1
   fi
@@ -566,12 +584,24 @@ refresh_if_needed() {
     systemctl start ipshield.service || true
     [ "$revision" != "$(applied_revision)" ] || return 0
   fi
-  : > "$marker"
+  echo 0 > "$marker"
+  before="$(status_identity)"
   log "Applying revision $revision (this can take a few minutes)..."
-  if ! systemctl start ipshield.service || [ "$revision" != "$(applied_revision)" ]; then
+  if ! systemctl start ipshield.service; then
+    # Refused at once if a manual run or ipshield-apply.service holds the
+    # ipshield lock: nothing was downloaded, so no delay. Such a run leaves the
+    # status alone; "ok" would come from the run holding the lock.
+    if [ "$before" = "$(status_identity)" ] || [ "$(status_value result '^(ok|fail)$' unknown)" = ok ]; then
+      err "Error: the refresh did not run; revision $revision will be tried again at the next exchange. See /var/log/update-ipshield.log."
+      return 1
+    fi
+  fi
+  date +%s > "$marker"
+  if [ "$revision" != "$(applied_revision)" ]; then
     err "Error: revision $revision was not applied. See /var/log/update-ipshield.log."
     return 1
   fi
+  rm -f "$marker"
   log "Revision $revision applied."
 }
 

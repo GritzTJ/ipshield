@@ -929,6 +929,7 @@ _apply_iptables_rules() {
   local chain="$1"
   local iface="${2:-}"
   local actioned=0
+  local failed=0
 
   local iface_args=()
   [ -n "$iface" ] && iface_args=( -i "$iface" )
@@ -947,8 +948,12 @@ _apply_iptables_rules() {
   # remove any existing ipshield LOG rule (generic pattern) then insert.
   if ! iptables -C "$chain" "${log_args[@]}" 2>/dev/null; then
     _remove_matching_rules "$chain" "--match-set $SET_NAME src.*-j LOG --log-prefix \"BLOCKED: \""
-    iptables -I "$chain" 1 "${log_args[@]}"
-    actioned=1
+    if iptables -I "$chain" 1 "${log_args[@]}"; then
+      actioned=1
+    else
+      err "Error: cannot insert the LOG rule in $chain."
+      failed=1
+    fi
   fi
 
   # DROP: same pattern (drift on -i possible). Insert it immediately AFTER the
@@ -965,10 +970,18 @@ _apply_iptables_rules() {
     else
       drop_pos=1
     fi
-    iptables -I "$chain" "$drop_pos" "${drop_args[@]}"
-    actioned=1
+    if iptables -I "$chain" "$drop_pos" "${drop_args[@]}"; then
+      actioned=1
+    else
+      err "Error: cannot insert the DROP rule in $chain."
+      failed=1
+    fi
   fi
 
+  if [ "$failed" -eq 1 ]; then
+    RULES_FAILED=1
+    return 1
+  fi
   if [ "$actioned" -eq 1 ]; then
     return 0
   fi
@@ -1000,7 +1013,10 @@ _apply_whitelist_iptables() {
 
   # Otherwise: remove all variants (with or without iface) and reinsert at pos 1
   _remove_matching_rules "$chain" "--match-set $WHITELIST_SET_NAME src.*-j ACCEPT"
-  iptables -I "$chain" 1 "${accept_args[@]}"
+  if ! iptables -I "$chain" 1 "${accept_args[@]}"; then
+    err "Error: cannot insert the whitelist ACCEPT rule in $chain."
+    RULES_FAILED=1
+  fi
 }
 
 # --- Remove whitelist ACCEPT rules (all occurrences, with or without iface) ---
@@ -1033,7 +1049,10 @@ _whitelist_or_cleanup_firewalld() {
   if [ "${#WHITELIST[@]}" -gt 0 ]; then
     if ! firewall-cmd --permanent --direct --query-rule ipv4 filter "$chain" 0 "${iface_args[@]}" -m set --match-set "$WHITELIST_SET_NAME" src -j ACCEPT >/dev/null 2>/dev/null; then
       _remove_firewalld_set_rules "$chain" "$WHITELIST_SET_NAME" || true
-      firewall-cmd --permanent --direct --add-rule ipv4 filter "$chain" 0 "${iface_args[@]}" -m set --match-set "$WHITELIST_SET_NAME" src -j ACCEPT >/dev/null
+      if ! firewall-cmd --permanent --direct --add-rule ipv4 filter "$chain" 0 "${iface_args[@]}" -m set --match-set "$WHITELIST_SET_NAME" src -j ACCEPT >/dev/null; then
+        err "Error: cannot add the firewalld whitelist ACCEPT rule in $chain."
+        RULES_FAILED=1
+      fi
       return 0
     fi
   else
@@ -1052,10 +1071,15 @@ _warn_hidden_docker_chains() {
 }
 
 # --- Firewall rules application ---
+# Returns non-zero if any rule could not be applied. errexit is off inside this
+# function when the caller tests its status, so rule commands report their
+# failures through RULES_FAILED.
+RULES_FAILED=0
 apply_firewall_rules() {
   local fw="$1"
 
   local docker_protected=0
+  RULES_FAILED=0
 
   # Warn if WAN interface could not be detected: DOCKER-USER will be filtered
   # without -i (legacy behaviour). Rules are still limited to ctstate NEW and
@@ -1131,10 +1155,16 @@ apply_firewall_rules() {
         # Best-effort removal: the helper warns and tips on failure but returns 1;
         # guard it so a single un-removable orphan does not abort the whole run.
         _remove_firewalld_block_rules INPUT || true
-        firewall-cmd --permanent --direct --add-rule ipv4 filter INPUT 1 "${fw_log_args[@]}" >/dev/null
-        firewall-cmd --permanent --direct --add-rule ipv4 filter INPUT 2 "${fw_state_args[@]}" -m set --match-set "$SET_NAME" src -j DROP >/dev/null
+        local add_failed=0
+        firewall-cmd --permanent --direct --add-rule ipv4 filter INPUT 1 "${fw_log_args[@]}" >/dev/null || add_failed=1
+        firewall-cmd --permanent --direct --add-rule ipv4 filter INPUT 2 "${fw_state_args[@]}" -m set --match-set "$SET_NAME" src -j DROP >/dev/null || add_failed=1
         need_reload=1
-        log "firewalld rules added (LOG + DROP)."
+        if [ "$add_failed" -eq 0 ]; then
+          log "firewalld rules added (LOG + DROP)."
+        else
+          err "Error: cannot add the firewalld INPUT rules."
+          RULES_FAILED=1
+        fi
       fi
       _whitelist_or_cleanup_firewalld INPUT && need_reload=1
       if [ "$need_reload" -eq 1 ] && ! _firewalld_reload_or_restart; then
@@ -1213,6 +1243,7 @@ $ufw_drop_line
       ;;
   esac
 
+  [ "$RULES_FAILED" -eq 0 ] || return 1
   if [ "$docker_protected" -eq 1 ]; then
     log "Docker detected: the DOCKER-USER chain is protected."
   fi

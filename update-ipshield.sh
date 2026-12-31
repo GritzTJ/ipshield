@@ -316,6 +316,7 @@ fmt_num() { printf "%d" "$1" | sed ':a;s/\([0-9]\)\([0-9]\{3\}\)\($\| \)/\1 \2\3
 # set on the last line: any other way out is a failure.
 STATUS_ARMED=0
 RUN_OK=0
+NO_FIREWALL=0
 STATUS_ENTRIES=""
 SOURCE_FAILED=()
 # Manager lines this run left out, by status key: refused by validation
@@ -334,6 +335,8 @@ _status_previous() {
 }
 
 # Atomically replace the status file. $1: ok or fail.
+# "no_firewall 1": the set was updated but no firewall uses it. Nothing is
+# blocked, so the result is "fail" whatever $1 says.
 # "entries", "applied_revision" and the discarded counts (absent if 0) describe
 # what is in the set: a failed run carries over the previous values of those it
 # did not change.
@@ -342,8 +345,10 @@ _write_status() {
   local content dir tmp url key count
   [ -n "$entries" ] || entries="$(_status_previous entries '^[1-9][0-9]{0,17}$')"
   [ "$1" = ok ] || revision="$(_status_previous applied_revision '^[1-9][0-9]{0,17}(\.[0-9a-f]{8})?$')"
+  local result="$1"
+  [ "$NO_FIREWALL" -eq 0 ] || result=fail
   content="time $(date +%s)
-result $1
+result $result
 entries $entries
 applied_revision $revision"
   for key in "${MANAGER_DISCARD_KEYS[@]}"; do
@@ -351,6 +356,7 @@ applied_revision $revision"
     [ "$1" = ok ] || count="$(_status_previous "$key" '^[1-9][0-9]{0,17}$')"
     [ "$count" -eq 0 ] || content+=$'\n'"$key $count"
   done
+  [ "$NO_FIREWALL" -eq 0 ] || content+=$'\n'"no_firewall 1"
   for url in "${SOURCE_FAILED[@]}"; do
     [[ "$url" =~ [[:space:][:cntrl:]] ]] || content+=$'\n'"source_failed $url"
   done
@@ -1894,6 +1900,7 @@ if [ "$DETECTED_FW" != "none" ]; then
     FW_APPLY_FAILED=1
   fi
 else
+  NO_FIREWALL=1
   err "No firewall detected. IPs are in the ipset but no blocking rule is active."
   err "Run setup-ipshield.sh to install a firewall, or install one manually."
 fi

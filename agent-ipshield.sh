@@ -372,7 +372,8 @@ drop_exemptions() {
   local rules
   rules="$(manager_dir)/rules"
   [ -f "$rules" ] || return 0
-  sed '/^exempt /d' "$rules" > "$TMP_DIR/rules.revoked" || return 1
+  # Split into fields like parse_rules: an indented line is an exemption too.
+  awk '$1 != "exempt"' "$rules" > "$TMP_DIR/rules.revoked" || return 1
   cmp -s "$TMP_DIR/rules.revoked" "$rules" || store_rules "$TMP_DIR/rules.revoked"
 }
 
@@ -568,6 +569,9 @@ apply_problem() {
     )"
     text="${text#; }"
   fi
+  if [ "$(status_value no_firewall '^1$' 0)" = 1 ]; then
+    text="no firewall detected on this server: nothing is blocked${text:+; $text}"
+  fi
   if parse_rules "$dir/rules" 0 "$TMP_DIR/rules.check"; then
     rejected="$(cat "$TMP_DIR/rules.check/rejected")"
     [ "$rejected" -eq 0 ] || text+="${text:+; }$rejected invalid line(s) ignored in the rules received"
@@ -731,8 +735,10 @@ refresh_if_needed() {
   if ! systemctl start ipshield.service; then
     # Refused at once if a manual run or ipshield-apply.service holds the
     # ipshield lock: nothing was downloaded, so no delay. Such a run leaves the
-    # status alone; "ok" would come from the run holding the lock.
-    if [ "$before" = "$(status_identity)" ] || [ "$(status_value result '^(ok|fail)$' unknown)" = ok ]; then
+    # status alone; "ok" or "no_firewall" would come from the run holding the
+    # lock, which ran to its end: a failed refresh writes neither.
+    if [ "$before" = "$(status_identity)" ] || [ "$(status_value result '^(ok|fail)$' unknown)" = ok ] \
+       || [ "$(status_value no_firewall '^1$' 0)" = 1 ]; then
       err "Error: the refresh did not run; revision $revision will be tried again at the next exchange. See /var/log/update-ipshield.log."
       return 1
     fi

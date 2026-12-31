@@ -175,6 +175,7 @@ At each exchange the agent sends: ipshield version, host name, outcome of the la
 - **Blocks** go through the same filters as the lists: reserved ranges and prefixes shorter than `BLOCKLIST_MIN_PREFIX` are rejected.
 - **Exemptions** only lift ipshield's blocking; the rest of the firewall still applies (unlike `WHITELIST`). No `ACCEPT` rule is added. See `MANAGER_EXEMPT` and `MANAGER_EXEMPT_MIN_PREFIX`.
 - **Rules refused by the local settings** are counted in the error reported to the console; the rest of the revision is applied.
+- **No firewall detected:** the refresh is reported as failed: the set is loaded but nothing is blocked.
 - **Manager unreachable:** the last rules stay in force, and entries still expire on time.
 - **Server revoked in the console:** exemptions are removed, lists and blocks are kept until `leave`.
 
@@ -489,6 +490,7 @@ sudo ./agent-ipshield.sh join https://manager.example.com
 - **Les blocages** passent par les mêmes filtres que les listes : les plages réservées et les préfixes plus courts que `BLOCKLIST_MIN_PREFIX` sont rejetés.
 - **Les exemptions** lèvent seulement le blocage d'ipshield ; le reste du firewall s'applique toujours (contrairement à `WHITELIST`). Aucune règle `ACCEPT` n'est ajoutée. Voir `MANAGER_EXEMPT` et `MANAGER_EXEMPT_MIN_PREFIX`.
 - **Les règles refusées par les réglages locaux** sont comptées dans l'erreur remontée à la console ; le reste de la révision est appliqué.
+- **Aucun firewall détecté :** le rafraîchissement est remonté en échec : le set est chargé mais rien n'est bloqué.
 - **Manager injoignable :** les dernières règles restent en vigueur, et les entrées expirent toujours à échéance.
 - **Serveur révoqué dans la console :** les exemptions sont retirées, les listes et blocages sont gardés jusqu'à `leave`.
 

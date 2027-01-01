@@ -1,5 +1,5 @@
 #!/bin/bash
-# ipshield v1.3.1
+# ipshield v1.3.2
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -319,6 +319,7 @@ RUN_OK=0
 NO_FIREWALL=0
 STATUS_ENTRIES=""
 SOURCE_FAILED=()
+SOURCE_DEGRADED=()
 # Manager lines this run left out, by status key: refused by validation
 # (rejected_*), or dropped by a setting or a limit (ignored_*).
 MANAGER_DISCARD_KEYS=(rejected_url ignored_url rejected_block rejected_exempt ignored_exempt)
@@ -359,6 +360,9 @@ applied_revision $revision"
   [ "$NO_FIREWALL" -eq 0 ] || content+=$'\n'"no_firewall 1"
   for url in "${SOURCE_FAILED[@]}"; do
     [[ "$url" =~ [[:space:][:cntrl:]] ]] || content+=$'\n'"source_failed $url"
+  done
+  for url in "${SOURCE_DEGRADED[@]}"; do
+    [[ "$url" =~ [[:space:][:cntrl:]] ]] || content+=$'\n'"source_degraded $url"
   done
   dir="${STATUS_FILE%/*}"
   mkdir -p "${dir:-/}" && tmp="$(mktemp -p "${dir:-/}" .status.XXXXXX)" || return 1
@@ -1552,6 +1556,7 @@ for i in "${!URLS[@]}"; do
 
   use_cache_reason=""
   update_cache=0
+  degraded=0   # downloaded, but much smaller than last time: not a failure
 
   if [ -z "${DL_OK_MAP[$i]:-}" ]; then
     use_cache_reason="download failed"
@@ -1567,6 +1572,7 @@ for i in "${!URLS[@]}"; do
         err "Warning: source $url degraded ($(fmt_num "$new_count") entries < $(fmt_num "$threshold"); last good $(fmt_num "$last_count")), but cache is stale (${cache_age_days}d >= ${SOURCE_CACHE_MAX_AGE}d). Refreshing baseline with new data."
         update_cache=1
       else
+        degraded=1
         use_cache_reason="degraded ($(fmt_num "$new_count") entries < $(fmt_num "$threshold") = $(fmt_num "$last_count") x $SOURCE_MIN_RATIO)"
       fi
     else
@@ -1577,7 +1583,7 @@ for i in "${!URLS[@]}"; do
   fi
 
   if [ -n "$use_cache_reason" ]; then
-    SOURCE_FAILED+=("$url")
+    if [ "$degraded" -eq 1 ]; then SOURCE_DEGRADED+=("$url"); else SOURCE_FAILED+=("$url"); fi
     if [ -f "$cache_file" ] && [ -s "$cache_file" ]; then
       cache_mtime="$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)"
       cache_age_days=$(( (now_ts - cache_mtime) / 86400 ))

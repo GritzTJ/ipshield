@@ -1,5 +1,5 @@
 #!/bin/bash
-# ipshield v1.3.1
+# ipshield v1.3.2
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -743,7 +743,7 @@ build_report() {
     [ -z "$problem" ] || echo "apply_error $problem"
     {
       grep -a '^local_' "$TMP_DIR/local" || true
-      [ ! -f "$file" ] || grep -a '^source_failed ' "$file" || true
+      [ ! -f "$file" ] || grep -aE '^source_(failed|degraded) ' "$file" || true
     } | awk -v max="$MAX_REPORT_LIST_BYTES" '{ size += length($0) + 1 } size <= max'
     echo "drops $drops"
     cat "$TMP_DIR/top"

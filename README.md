@@ -168,7 +168,7 @@ sudo ./agent-ipshield.sh join https://manager.example.com
 
 `join` needs an installed ipshield (`setup-ipshield.sh`) and asks for the enrolment code shown by the console (single use, valid 15 minutes). The code is typed at the prompt, never given as an argument. `join` then makes the first exchange right away, applies the rules received and says how it went: `Success`, attached with a warning, or attached but the exchange failed (it is retried, no need to join again). When the agent applies new rules, it tells the manager at once. Options: `--interval MIN` (1-1440, default 5) and `--ca FILE` (PEM certificate of a private authority). The `ipshield-agent.timer` unit runs the script from the clone: keep it in place (after moving it, `leave` then `join` again).
 
-At each exchange the agent sends: ipshield version, host name, outcome of the last refresh, local list URLs and whitelist, failing sources, the number of rejected packets and the 50 most frequent source IP / port / protocol found in the logs (a sample when `LOG_LIMIT` applies). When the rules change, it runs `ipshield.service`.
+At each exchange the agent sends: ipshield version, host name, outcome of the last refresh, local list URLs and whitelist, failing and shrunk sources, the number of rejected packets and the 50 most frequent source IP / port / protocol found in the logs (a sample when `LOG_LIMIT` applies). When the rules change, it runs `ipshield.service`.
 
 - **Delay:** a change takes a few minutes (next exchange plus a full refresh).
 - **Established connections are not cut:** only new connections are blocked.
@@ -483,7 +483,7 @@ sudo ./agent-ipshield.sh join https://manager.example.com
 
 `join` nécessite un ipshield installé (`setup-ipshield.sh`) et demande le code de rattachement affiché par la console (usage unique, valable 15 minutes). Le code se saisit à l'invite, jamais en argument. `join` fait ensuite le premier échange sans attendre, applique les règles reçues et annonce le résultat : `Success`, rattaché avec un avertissement, ou rattaché mais échange en échec (il est retenté, inutile de refaire `join`). Quand l'agent applique de nouvelles règles, il en informe aussitôt le manager. Options : `--interval MIN` (1-1440, défaut 5) et `--ca FILE` (certificat PEM d'une autorité privée). L'unité `ipshield-agent.timer` exécute le script depuis le clone : ne le déplacez pas (après un déplacement, `leave` puis `join`).
 
-À chaque échange, l'agent envoie : version d'ipshield, nom d'hôte, résultat du dernier refresh, URL des listes et whitelist locales, sources en échec, nombre de paquets rejetés et les 50 couples IP source / port / protocole les plus fréquents des logs (un échantillon quand `LOG_LIMIT` s'applique). Quand les règles changent, il lance `ipshield.service`.
+À chaque échange, l'agent envoie : version d'ipshield, nom d'hôte, résultat du dernier refresh, URL des listes et whitelist locales, sources en échec ou anormalement réduites, nombre de paquets rejetés et les 50 couples IP source / port / protocole les plus fréquents des logs (un échantillon quand `LOG_LIMIT` s'applique). Quand les règles changent, il lance `ipshield.service`.
 
 - **Délai :** un changement prend quelques minutes (échange suivant plus un refresh complet).
 - **Les connexions établies ne sont pas coupées :** seules les nouvelles connexions sont bloquées.

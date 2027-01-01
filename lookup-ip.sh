@@ -1,5 +1,5 @@
 #!/bin/bash
-# ipshield v1.3.0
+# ipshield v1.3.1
 set -euo pipefail
 umask 077
 

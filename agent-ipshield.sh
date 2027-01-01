@@ -1,5 +1,5 @@
 #!/bin/bash
-# ipshield v1.3.0
+# ipshield v1.3.1
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -53,6 +53,9 @@ AGENT_CA=""
 AGENT_TOKEN=""
 TMP_DIR=""
 JOINING=0
+TIMER_DUE=0   # join: the timer is enabled but not started yet
+REFRESHED=0   # sync: a refresh was run or attempted
+SYNC_RC=0
 
 log() { echo "$*"; }
 err() { echo "$*" >&2; }
@@ -66,6 +69,8 @@ cleanup() {
     remove_units || true
     remove_agent_dir || true
   fi
+  # Interrupted during the first exchange: the server is attached all the same.
+  [ "$TIMER_DUE" -eq 0 ] || systemctl start ipshield-agent.timer || true
   [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
   exit "$rc"
 }
@@ -187,7 +192,8 @@ Unit=ipshield-agent.service
 WantedBy=timers.target
 UNIT
   systemctl daemon-reload
-  systemctl enable --now ipshield-agent.timer
+  # Not started here: join makes the first exchange itself, where it can be seen.
+  systemctl enable ipshield-agent.timer
 }
 
 remove_units() {
@@ -483,7 +489,43 @@ cmd_join() {
   printf '%s\n' "$token" | write_file "$AGENT_DIR/token" 600
   install_units "$interval" "$script"
   JOINING=0
-  log "Attached to $url. Exchange every $interval minute(s) (ipshield-agent.timer)."
+  TIMER_DUE=1
+  first_exchange "$url" "$interval"
+}
+
+# The first exchange, made while the administrator is watching, and its outcome.
+first_exchange() {
+  local url="$1"
+  local interval="$2"
+  local problem entries
+
+  log "Enrolled. First exchange with the manager..."
+  load_identity
+  take_lock 60 || die "another exchange is running."
+  read_local_conf
+  sync_once
+  problem="$(apply_problem)"
+  entries="$(status_value entries '^[0-9]{1,18}$' 0)"
+  exec 9>&-
+  TIMER_DUE=0
+  systemctl start ipshield-agent.timer || {
+    err "Error: ipshield-agent.timer did not start: run 'systemctl start ipshield-agent.timer'."
+    SYNC_RC=1
+  }
+
+  if [ "$SYNC_RC" -ne 0 ]; then
+    err "Attached to $url, but the first exchange did not complete (see above)."
+    err "It is retried every $interval minute(s): no need to join again."
+    return 1
+  fi
+  if [ -n "$problem" ]; then
+    log "Attached to $url, with a warning: $problem"
+  elif [ "$entries" -gt 0 ]; then
+    log "Success: attached to $url, rules up to date, $entries addresses blocked."
+  else
+    log "Success: attached to $url, rules up to date."
+  fi
+  log "Exchange every $interval minute(s) (ipshield-agent.timer)."
 }
 
 # --- sync ---
@@ -730,6 +772,7 @@ refresh_if_needed() {
     [ "$revision" != "$(applied_revision)" ] || return 0
   fi
   echo 0 > "$marker"
+  REFRESHED=1
   before="$(status_identity)"
   log "Applying revision $revision (this can take a few minutes)..."
   if ! systemctl start ipshield.service; then
@@ -752,16 +795,13 @@ refresh_if_needed() {
   log "Revision $revision applied."
 }
 
-cmd_sync() {
-  local now status
+# One exchange: send the report, keep the rules received. Sets SYNC_RC to 1 on
+# failure; not a return status, which would turn errexit off in here.
+exchange() {
+  local now="$1"
+  local status
   local response="$TMP_DIR/sync.response"
   local rc=0
-
-  [ $# -eq 0 ] || die "sync takes no argument."
-  load_identity
-  take_lock 0 || die "another exchange is running."
-  read_local_conf
-  now="$(date +%s)"
 
   build_report "$TMP_DIR/sync.request"
   status="$(http_post /api/agent/v1/sync "$TMP_DIR/sync.request" "$response")"
@@ -785,8 +825,34 @@ cmd_sync() {
 
   # Also without a valid response: entries expire on time.
   materialize_rules "$now" || rc=1
-  refresh_if_needed "$now" || rc=1
-  return "$rc"
+  [ "$rc" -eq 0 ] || SYNC_RC=1
+}
+
+# An exchange and the refresh it calls for. If one ran, a second exchange tells
+# the manager its outcome now rather than at the next one.
+sync_once() {
+  local now rc
+  now="$(date +%s)"
+  SYNC_RC=0
+  REFRESHED=0
+  exchange "$now"
+  refresh_if_needed "$now" || SYNC_RC=1
+  if [ "$REFRESHED" -eq 1 ]; then
+    rc=$SYNC_RC
+    exchange "$(date +%s)"
+    [ "$SYNC_RC" -eq "$rc" ] || err "Warning: the outcome was not reported; it goes with the next exchange."
+    # The outcome of the command is that of the first exchange and the refresh.
+    SYNC_RC=$rc
+  fi
+}
+
+cmd_sync() {
+  [ $# -eq 0 ] || die "sync takes no argument."
+  load_identity
+  take_lock 0 || die "another exchange is running."
+  read_local_conf
+  sync_once
+  return "$SYNC_RC"
 }
 
 # --- leave ---
